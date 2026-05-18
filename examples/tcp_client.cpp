@@ -10,7 +10,17 @@ int main() {
 
     hv::TcpClient client;
     client.on_connection = [&client](const hv::TcpConnection::Ptr&) {
+        // 1. Delimiter mode
         client.send("hello tcp\n");
+
+        // 2. FixedLength mode
+        // client.send("0123456789");
+
+        // 3. LengthField mode
+        // uint32_t len = 5;
+        // len = htonl(len); // if length_field_big_endian = true
+        // client.send(&len, 4);
+        // client.send("hello");
     };
     client.on_message = [&done](const hv::TcpConnection::Ptr&, std::string_view msg) {
         std::cout << "tcp response: " << msg;

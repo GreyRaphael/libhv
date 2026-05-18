@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -18,7 +19,11 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <afunix.h>
+#include <io.h>
 #pragma comment(lib, "ws2_32.lib")
+#define HV_HAS_UNIX_DOMAIN_SOCKET 1
+#define unlink _unlink
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>

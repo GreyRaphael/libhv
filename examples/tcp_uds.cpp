@@ -7,7 +7,11 @@
 
 int main() {
 #if defined(HV_HAS_UNIX_DOMAIN_SOCKET)
+#ifdef _WIN32
+    const std::string path = "hv-example.sock";
+#else
     const std::string path = "/tmp/hv-example.sock";
+#endif
 
     hv::UnixDomainServer server;
     server.on_message = [](const hv::TcpConnection::Ptr& conn, std::string_view msg) {

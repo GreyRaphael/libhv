@@ -6,8 +6,20 @@
 
 int main() {
     hv::UnpackSetting unpack;
+
+    // 1. Delimiter mode
     unpack.mode = hv::UnpackMode::Delimiter;
     unpack.delimiter = "\n";
+
+    // 2. FixedLength mode
+    // unpack.mode = hv::UnpackMode::FixedLength;
+    // unpack.fixed_length = 10;
+
+    // 3. LengthField mode (e.g. 4 bytes length + body)
+    // unpack.mode = hv::UnpackMode::LengthField;
+    // unpack.length_field_offset = 0;
+    // unpack.length_field_bytes = 4;
+    // unpack.length_field_big_endian = true;
 
     hv::TcpServer server;
     server.set_thread_num(2);
