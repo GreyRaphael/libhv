@@ -294,6 +294,8 @@ public:
     TcpClient() = default;
     ~TcpClient() { stop(); }
 
+    void set_unpack(UnpackSetting setting) { unpack_setting_ = std::move(setting); has_unpack_ = true; }
+
     bool connect(const Endpoint& ep) {
         if (!thread_.joinable()) {
             thread_ = std::thread([this] { loop_.run(); });
@@ -352,6 +354,9 @@ private:
             return;
         }
         conn_ = std::make_shared<TcpConnection>(loop_, fd);
+        if (has_unpack_) {
+            conn_->set_unpack(unpack_setting_);
+        }
         conn_->on_connect = on_connection;
         conn_->on_message = on_message;
         conn_->on_close = on_close;
@@ -361,6 +366,8 @@ private:
     EventLoop loop_;
     std::thread thread_;
     ConnectionPtr conn_;
+    bool has_unpack_ = false;
+    UnpackSetting unpack_setting_;
 };
 
 } // namespace hv

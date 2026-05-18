@@ -8,7 +8,12 @@ int main() {
     std::promise<void> done;
     auto finished = done.get_future();
 
+    hv::UnpackSetting unpack;
+    unpack.mode = hv::UnpackMode::Delimiter;
+    unpack.delimiter = "\n";
+
     hv::TcpClient client;
+    client.set_unpack(unpack);
     client.on_connection = [&client](const hv::TcpConnection::Ptr&) {
         // 1. Delimiter mode
         client.send("hello tcp\n");
