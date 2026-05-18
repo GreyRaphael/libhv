@@ -1,0 +1,148 @@
+#pragma once
+
+#include "event_loop.hpp"
+
+#include <array>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <thread>
+
+namespace hv {
+
+struct UdpPacket {
+    std::string data;
+    sockaddr_storage peer {};
+    socklen_t peer_len = 0;
+};
+
+class UdpServer {
+public:
+    using MessageCallback = std::function<void(const UdpPacket&)>;
+
+    UdpServer() = default;
+    ~UdpServer() { stop(); }
+
+    bool start(const Endpoint& ep) {
+        fd_ = make_udp_socket(ep);
+        if (fd_ == invalid_socket) {
+            return false;
+        }
+        thread_ = std::thread([this] { loop_.run(); });
+        loop_.post([this] {
+            loop_.add(fd_, EventLoop::Channel{
+                [this](socket_t) { handle_read(); },
+                {},
+                {},
+                true,
+                false,
+            });
+        });
+        return true;
+    }
+
+    bool start(std::string host, uint16_t port) {
+        return start(endpoint(std::move(host), port));
+    }
+
+    void send_to(const void* data, size_t size, const sockaddr* peer, socklen_t peer_len) {
+        if (fd_ == invalid_socket) {
+            return;
+        }
+        ::sendto(fd_, static_cast<const char*>(data), static_cast<int>(size), 0, peer, peer_len);
+    }
+
+    void send_to(std::string_view data, const UdpPacket& packet) {
+        send_to(data.data(), data.size(), reinterpret_cast<const sockaddr*>(&packet.peer), packet.peer_len);
+    }
+
+    void stop() {
+        if (fd_ != invalid_socket) {
+            loop_.post([this] {
+                if (fd_ != invalid_socket) {
+                    loop_.remove(fd_, true);
+                    fd_ = invalid_socket;
+                }
+            });
+        }
+        loop_.stop();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    MessageCallback on_message;
+
+private:
+    void handle_read() {
+        while (true) {
+            std::array<char, 65536> buf {};
+            UdpPacket packet;
+            packet.peer_len = sizeof(packet.peer);
+            const int n = static_cast<int>(::recvfrom(fd_, buf.data(), static_cast<int>(buf.size()), 0,
+                                                      reinterpret_cast<sockaddr*>(&packet.peer), &packet.peer_len));
+            if (n > 0) {
+                packet.data.assign(buf.data(), static_cast<size_t>(n));
+                if (on_message) {
+                    on_message(packet);
+                }
+                continue;
+            }
+            if (!would_block()) {
+                stop();
+            }
+            break;
+        }
+    }
+
+    EventLoop loop_;
+    std::thread thread_;
+    socket_t fd_ = invalid_socket;
+};
+
+class UdpClient {
+public:
+    UdpClient() { ensure_socket_runtime(); }
+    ~UdpClient() { close(); }
+
+    bool open() {
+        fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+        return fd_ != invalid_socket;
+    }
+
+    bool send_to(std::string_view host, uint16_t port, std::string_view data) {
+        if (fd_ == invalid_socket && !open()) {
+            return false;
+        }
+        addrinfo hints {};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* result = nullptr;
+        const std::string service = std::to_string(port);
+        const std::string host_copy(host);
+        if (getaddrinfo(host_copy.c_str(), service.c_str(), &hints, &result) != 0) {
+            return false;
+        }
+        bool ok = false;
+        for (addrinfo* ai = result; ai; ai = ai->ai_next) {
+            if (::sendto(fd_, data.data(), static_cast<int>(data.size()), 0, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) >= 0) {
+                ok = true;
+                break;
+            }
+        }
+        freeaddrinfo(result);
+        return ok;
+    }
+
+    void close() {
+        if (fd_ != invalid_socket) {
+            close_socket(fd_);
+            fd_ = invalid_socket;
+        }
+    }
+
+private:
+    socket_t fd_ = invalid_socket;
+};
+
+} // namespace hv

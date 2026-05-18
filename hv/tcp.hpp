@@ -1,0 +1,366 @@
+#pragma once
+
+#include "event_loop.hpp"
+#include "unpack.hpp"
+
+#include <array>
+#include <atomic>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace hv {
+
+class TcpConnection : public std::enable_shared_from_this<TcpConnection> {
+public:
+    using Ptr = std::shared_ptr<TcpConnection>;
+    using MessageCallback = std::function<void(const Ptr&, std::string_view)>;
+    using EventCallback = std::function<void(const Ptr&)>;
+
+    TcpConnection(EventLoop& loop, socket_t fd)
+        : loop_(loop), fd_(fd), id_(fd) {
+        set_nonblocking(fd_);
+        set_nodelay(fd_);
+    }
+
+    ~TcpConnection() { close(); }
+
+    socket_t fd() const { return fd_; }
+    socket_t id() const { return id_; }
+    EventLoop& loop() { return loop_; }
+    bool connected() const { return connected_.load(); }
+
+    void set_unpack(UnpackSetting setting) {
+        unpacker_ = std::make_unique<Unpacker>(std::move(setting));
+    }
+
+    void start() {
+        auto self = shared_from_this();
+        connected_.store(true);
+        loop_.add(fd_, EventLoop::Channel{
+            [weak = std::weak_ptr<TcpConnection>(self)](socket_t) {
+                if (auto conn = weak.lock()) {
+                    conn->handle_read();
+                }
+            },
+            [weak = std::weak_ptr<TcpConnection>(self)](socket_t) {
+                if (auto conn = weak.lock()) {
+                    conn->handle_write();
+                }
+            },
+            [weak = std::weak_ptr<TcpConnection>(self)](socket_t) {
+                if (auto conn = weak.lock()) {
+                    conn->connected_.store(false);
+                    if (conn->on_close) {
+                        conn->on_close(conn);
+                    }
+                }
+            },
+            true,
+            false,
+        });
+        if (on_connect) {
+            on_connect(self);
+        }
+    }
+
+    void send(std::string data) {
+        auto self = shared_from_this();
+        loop_.post([self, data = std::move(data)]() mutable {
+            if (!self->connected()) {
+                return;
+            }
+            self->out_.push_back(std::move(data));
+            self->loop_.modify(self->fd_, true, true);
+        });
+    }
+
+    void send(const void* data, size_t size) {
+        send(std::string(static_cast<const char*>(data), size));
+    }
+
+    void close() {
+        socket_t old = fd_;
+        if (old == invalid_socket) {
+            return;
+        }
+        fd_ = invalid_socket;
+        connected_.store(false);
+        loop_.remove(old, true);
+    }
+
+    MessageCallback on_message;
+    EventCallback on_connect;
+    EventCallback on_close;
+
+private:
+    void handle_read() {
+        std::array<char, 8192> buf {};
+        while (true) {
+            const int n = static_cast<int>(::recv(fd_, buf.data(), static_cast<int>(buf.size()), 0));
+            if (n > 0) {
+                if (unpacker_) {
+                    unpacker_->feed(buf.data(), static_cast<size_t>(n), [this](std::vector<uint8_t> packet) {
+                        if (on_message) {
+                            auto self = shared_from_this();
+                            on_message(self, std::string_view(reinterpret_cast<const char*>(packet.data()), packet.size()));
+                        }
+                    });
+                } else if (on_message) {
+                    auto self = shared_from_this();
+                    on_message(self, std::string_view(buf.data(), static_cast<size_t>(n)));
+                }
+                continue;
+            }
+            if (n == 0 || !would_block()) {
+                close();
+            }
+            break;
+        }
+    }
+
+    void handle_write() {
+        while (!out_.empty()) {
+            std::string& front = out_.front();
+            const char* ptr = front.data() + out_offset_;
+            const size_t left = front.size() - out_offset_;
+            const int n = static_cast<int>(::send(fd_, ptr, static_cast<int>(left), 0));
+            if (n > 0) {
+                out_offset_ += static_cast<size_t>(n);
+                if (out_offset_ == front.size()) {
+                    out_.pop_front();
+                    out_offset_ = 0;
+                }
+                continue;
+            }
+            if (!would_block()) {
+                close();
+            }
+            return;
+        }
+        loop_.modify(fd_, true, false);
+    }
+
+    EventLoop& loop_;
+    socket_t fd_ = invalid_socket;
+    socket_t id_ = invalid_socket;
+    std::atomic_bool connected_ {false};
+    std::deque<std::string> out_;
+    size_t out_offset_ = 0;
+    std::unique_ptr<Unpacker> unpacker_;
+};
+
+class TcpServer {
+public:
+    using ConnectionPtr = TcpConnection::Ptr;
+    using ConnectionCallback = TcpConnection::EventCallback;
+    using MessageCallback = TcpConnection::MessageCallback;
+
+    TcpServer() = default;
+    ~TcpServer() { stop(); }
+
+    void set_thread_num(size_t threads) { thread_num_ = std::max<size_t>(1, threads); }
+    void set_unpack(UnpackSetting setting) { unpack_setting_ = std::move(setting); has_unpack_ = true; }
+
+    bool start(const Endpoint& ep, int backlog = 128) {
+        listen_fd_ = make_tcp_listen_socket(ep, backlog);
+        if (listen_fd_ == invalid_socket) {
+            return false;
+        }
+        workers_.start(thread_num_);
+        accept_thread_ = std::thread([this] { accept_loop_.run(); });
+        accept_loop_.post([this] {
+            accept_loop_.add(listen_fd_, EventLoop::Channel{
+                [this](socket_t fd) { handle_accept(fd); },
+                {},
+                {},
+                true,
+                false,
+            });
+        });
+        return true;
+    }
+
+    bool start(std::string host, uint16_t port, int backlog = 128) {
+        return start(endpoint(std::move(host), port), backlog);
+    }
+
+    bool start_unix(std::string path, int backlog = 128) {
+        return start(unix_endpoint(std::move(path)), backlog);
+    }
+
+    void stop() {
+        if (listen_fd_ != invalid_socket) {
+            accept_loop_.post([this] {
+                if (listen_fd_ != invalid_socket) {
+                    accept_loop_.remove(listen_fd_, true);
+                    listen_fd_ = invalid_socket;
+                }
+            });
+        }
+        std::vector<ConnectionPtr> conns;
+        {
+            std::lock_guard lock(connections_mutex_);
+            for (auto& [fd, conn] : connections_) {
+                (void)fd;
+                conns.push_back(conn);
+            }
+            connections_.clear();
+        }
+        for (auto& conn : conns) {
+            conn->close();
+        }
+        accept_loop_.stop();
+        if (accept_thread_.joinable()) {
+            accept_thread_.join();
+        }
+        workers_.stop();
+    }
+
+    size_t connection_count() const {
+        std::lock_guard lock(connections_mutex_);
+        return connections_.size();
+    }
+
+    void broadcast(std::string data) {
+        std::lock_guard lock(connections_mutex_);
+        for (auto& [fd, conn] : connections_) {
+            (void)fd;
+            conn->send(data);
+        }
+    }
+
+    ConnectionCallback on_connection;
+    MessageCallback on_message;
+    ConnectionCallback on_close;
+
+private:
+    void handle_accept(socket_t listen_fd) {
+        while (true) {
+            sockaddr_storage ss {};
+            socklen_t len = sizeof(ss);
+            socket_t client = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&ss), &len);
+            if (client == invalid_socket) {
+                return;
+            }
+            set_nonblocking(client);
+            set_nodelay(client);
+            EventLoop& loop = workers_.next_loop();
+            loop.post([this, client, &loop] {
+                auto conn = std::make_shared<TcpConnection>(loop, client);
+                if (has_unpack_) {
+                    conn->set_unpack(unpack_setting_);
+                }
+                conn->on_connect = on_connection;
+                conn->on_message = on_message;
+                conn->on_close = [this](const ConnectionPtr& c) {
+                    {
+                        std::lock_guard lock(connections_mutex_);
+                        connections_.erase(c->id());
+                    }
+                    if (on_close) {
+                        on_close(c);
+                    }
+                };
+                {
+                    std::lock_guard lock(connections_mutex_);
+                    connections_[client] = conn;
+                }
+                conn->start();
+            });
+        }
+    }
+
+    size_t thread_num_ = 1;
+    socket_t listen_fd_ = invalid_socket;
+    EventLoop accept_loop_;
+    std::thread accept_thread_;
+    EventLoopThreadPool workers_;
+    bool has_unpack_ = false;
+    UnpackSetting unpack_setting_;
+    mutable std::mutex connections_mutex_;
+    std::unordered_map<socket_t, ConnectionPtr> connections_;
+};
+
+class TcpClient {
+public:
+    using ConnectionPtr = TcpConnection::Ptr;
+
+    TcpClient() = default;
+    ~TcpClient() { stop(); }
+
+    bool connect(const Endpoint& ep) {
+        if (!thread_.joinable()) {
+            thread_ = std::thread([this] { loop_.run(); });
+        }
+
+        socket_t fd = connect_socket_nonblocking(ep);
+        if (fd == invalid_socket) {
+            return false;
+        }
+        loop_.post([this, fd] {
+            loop_.add(fd, EventLoop::Channel{
+                {},
+                [this, fd](socket_t) { finish_connect(fd); },
+                {},
+                false,
+                true,
+            });
+        });
+        return true;
+    }
+
+    bool connect(std::string host, uint16_t port) {
+        return connect(endpoint(std::move(host), port));
+    }
+
+    bool connect_unix(std::string path) {
+        return connect(unix_endpoint(std::move(path)));
+    }
+
+    void send(std::string data) {
+        if (conn_) {
+            conn_->send(std::move(data));
+        }
+    }
+
+    void stop() {
+        if (conn_) {
+            conn_->close();
+            conn_.reset();
+        }
+        loop_.stop();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    TcpConnection::EventCallback on_connection;
+    TcpConnection::MessageCallback on_message;
+    TcpConnection::EventCallback on_close;
+
+private:
+    void finish_connect(socket_t fd) {
+        loop_.remove(fd, false);
+        if (!socket_connect_finished(fd)) {
+            close_socket(fd);
+            return;
+        }
+        conn_ = std::make_shared<TcpConnection>(loop_, fd);
+        conn_->on_connect = on_connection;
+        conn_->on_message = on_message;
+        conn_->on_close = on_close;
+        conn_->start();
+    }
+
+    EventLoop loop_;
+    std::thread thread_;
+    ConnectionPtr conn_;
+};
+
+} // namespace hv
