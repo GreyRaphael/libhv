@@ -3,7 +3,9 @@
 #include "event_loop.hpp"
 
 #include <array>
+#include <chrono>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -132,6 +134,34 @@ public:
         }
         freeaddrinfo(result);
         return ok;
+    }
+
+    std::optional<UdpPacket> recv_from(std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+        if (fd_ == invalid_socket && !open()) {
+            return std::nullopt;
+        }
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd_, &rfds);
+        timeval tv {};
+        tv.tv_sec = static_cast<long>(timeout.count() / 1000);
+        tv.tv_usec = static_cast<long>((timeout.count() % 1000) * 1000);
+        const int ready = ::select(static_cast<int>(fd_ + 1), &rfds, nullptr, nullptr, &tv);
+        if (ready <= 0) {
+            return std::nullopt;
+        }
+
+        std::array<char, 65536> buf {};
+        UdpPacket packet;
+        packet.peer_len = sizeof(packet.peer);
+        const int n = static_cast<int>(::recvfrom(fd_, buf.data(), static_cast<int>(buf.size()), 0,
+                                                  reinterpret_cast<sockaddr*>(&packet.peer), &packet.peer_len));
+        if (n <= 0) {
+            return std::nullopt;
+        }
+        packet.data.assign(buf.data(), static_cast<size_t>(n));
+        return packet;
     }
 
     void close() {

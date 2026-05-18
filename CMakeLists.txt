@@ -23,8 +23,24 @@ endif()
 option(BUILD_EXAMPLES "Build examples" OFF)
 
 if(BUILD_EXAMPLES)
-    add_executable(hv_basic examples/basic.cpp)
-    target_link_libraries(hv_basic PRIVATE hv::hv)
+    set(HV_EXAMPLES
+        tcp_server
+        tcp_client
+        udp_server
+        udp_client
+        http_server
+        http_client
+        websocket_server
+        websocket_client
+        mqtt_server
+        mqtt_client
+        tcp_uds
+    )
+
+    foreach(example IN LISTS HV_EXAMPLES)
+        add_executable(hv_${example} examples/${example}.cpp)
+        target_link_libraries(hv_${example} PRIVATE hv::hv)
+    endforeach()
 endif()
 
 include(GNUInstallDirs)
