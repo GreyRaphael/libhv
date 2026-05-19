@@ -1,8 +1,10 @@
-#include <hv/hv.hpp>
-
+#include <cctype>
 #include <chrono>
+#include <hv/hv.hpp>
 #include <iostream>
 #include <thread>
+#include <print>
+
 
 int main() {
     hv::UnpackSetting unpack;
@@ -28,8 +30,12 @@ int main() {
         std::cout << "tcp client connected: " << conn->id() << "\n";
     };
     server.on_message = [](const hv::TcpConnection::Ptr& conn, std::string_view msg) {
-        std::cout << "tcp recv: " << msg;
-        conn->send(std::string("echo: ") + std::string(msg));
+        std::println("server recv: {} bytest", msg.size());
+        std::string processed(msg);
+        for (char& c : processed) {
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        conn->send(processed + processed);
     };
     server.on_close = [](const hv::TcpConnection::Ptr& conn) {
         std::cout << "tcp client closed: " << conn->id() << "\n";
