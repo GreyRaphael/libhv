@@ -4,8 +4,11 @@
 
 int main() {
     hv::UnpackSetting unpack;
-    unpack.mode = hv::UnpackMode::Delimiter;
-    unpack.delimiter = ";:";
+    // unpack.mode = hv::UnpackMode::Delimiter;
+    // unpack.delimiter = ";:";
+
+    unpack.mode = hv::UnpackMode::FixedLength;
+    unpack.fixed_length = 3;
 
     hv::TcpClient client;
     client.set_unpack(unpack);

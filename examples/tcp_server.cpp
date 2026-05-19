@@ -9,12 +9,12 @@ int main() {
     hv::UnpackSetting unpack;
 
     // 1. Delimiter mode
-    unpack.mode = hv::UnpackMode::Delimiter;
-    unpack.delimiter = ";:";
+    // unpack.mode = hv::UnpackMode::Delimiter;
+    // unpack.delimiter = ";:";
 
     // 2. FixedLength mode
-    // unpack.mode = hv::UnpackMode::FixedLength;
-    // unpack.fixed_length = 10;
+    unpack.mode = hv::UnpackMode::FixedLength;
+    unpack.fixed_length = 3;
 
     // 3. LengthField mode (e.g. 4 bytes length + body)
     // unpack.mode = hv::UnpackMode::LengthField;
