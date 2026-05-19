@@ -7,8 +7,13 @@ int main() {
     // unpack.mode = hv::UnpackMode::Delimiter;
     // unpack.delimiter = ";:";
 
-    unpack.mode = hv::UnpackMode::FixedLength;
-    unpack.fixed_length = 3;
+    // unpack.mode = hv::UnpackMode::FixedLength;
+    // unpack.fixed_length = 3;
+
+    unpack.mode = hv::UnpackMode::LengthField;
+    unpack.length_field_offset = 0;
+    unpack.length_field_bytes = 4;
+    unpack.length_field_big_endian = true;
 
     hv::TcpClient client;
     client.set_unpack(unpack);
@@ -34,8 +39,17 @@ int main() {
             break;
         }
         if (!line.empty()) {
-            // Append delimiter for Delimiter mode
-            client.send(line);
+            int32_t net_size = htonl(line.size());
+            std::string packet;
+            packet.resize(4 + line.size());  // 分配 4 字节 Header + Body 长度
+
+            // 将 4 字节的大端序长度拷贝进 packet 的前 4 字节
+            memcpy(packet.data(), &net_size, 4);
+            // 将 Body 拷贝进后面的空间
+            memcpy(packet.data() + 4, line.data(), line.size());
+
+            // 💡 只进行一次 send，保证数据的绝对连续性和内存安全
+            client.send(packet);
         }
     }
 
