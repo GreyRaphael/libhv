@@ -6,6 +6,22 @@
 #include <print>
 #include <thread>
 
+std::string int32_to_big_endian_string(int32_t value) {
+    // 1. 如果当前系统是小端序(Little Endian)，则翻转字节使其变成大端序
+    if constexpr (std::endian::native == std::endian::little) {
+        value = std::byteswap(value);
+    }
+
+    // 2. 此时 value 已经在内存中是大端序了，直接将其字节拷贝到 string 中
+    std::string result;
+    result.resize(sizeof(int32_t));
+
+    // 使用 std::memcpy 安全地规避严格别名规则(Strict Aliasing Rule)
+    std::memcpy(result.data(), &value, sizeof(int32_t));
+
+    return result;
+}
+
 int main() {
     hv::UnpackSetting unpack;
 
@@ -35,15 +51,13 @@ int main() {
         for (char& c : processed) {
             c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         }
-        std::string packet;
-        int32_t net_size = htonl(processed.size() * 2);
-        packet.resize(4 + processed.size() * 2);
 
-        memcpy(packet.data(), &net_size, 4);
-        memcpy(packet.data() + 4, processed.data(), processed.size());
-        memcpy(packet.data() + 4 + processed.size(), processed.data(), processed.size());
-        std::println("sever send {} bytes", packet.size());
-        conn->send(packet);
+        auto length_str = int32_to_big_endian_string(processed.size() * 2);
+        std::println("sever send {} bytes", processed.size() * 2 + length_str.size());
+
+        conn->send(length_str);
+        conn->send(processed);
+        conn->send(processed);
     };
     server.on_close = [](const hv::TcpConnection::Ptr& conn) {
         std::cout << "tcp client closed: " << conn->id() << "\n";
