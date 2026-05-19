@@ -2,16 +2,15 @@
 #include <chrono>
 #include <hv/hv.hpp>
 #include <iostream>
-#include <thread>
 #include <print>
-
+#include <thread>
 
 int main() {
     hv::UnpackSetting unpack;
 
     // 1. Delimiter mode
     unpack.mode = hv::UnpackMode::Delimiter;
-    unpack.delimiter = "\n";
+    unpack.delimiter = ";:";
 
     // 2. FixedLength mode
     // unpack.mode = hv::UnpackMode::FixedLength;
@@ -27,10 +26,10 @@ int main() {
     server.set_thread_num(2);
     server.set_unpack(unpack);
     server.on_connection = [](const hv::TcpConnection::Ptr& conn) {
-        std::cout << "tcp client connected: " << conn->id() << "\n";
+        std::println("tcp client connected:, fd={}", conn->id());
     };
     server.on_message = [](const hv::TcpConnection::Ptr& conn, std::string_view msg) {
-        std::println("server recv: {} bytest", msg.size());
+        std::println("server recv {} bytes, content={}", msg.size(), msg);
         std::string processed(msg);
         for (char& c : processed) {
             c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
