@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -91,7 +92,13 @@ public:
         while (true) {
             auto header_end = buffer_.find("\r\n\r\n");
             if (header_end == std::string::npos) {
+                if (buffer_.size() > max_header_size) {
+                    throw std::runtime_error("HTTP header exceeds max_header_size");
+                }
                 return;
+            }
+            if (header_end > max_header_size) {
+                throw std::runtime_error("HTTP header exceeds max_header_size");
             }
             const std::string head = buffer_.substr(0, header_end);
             std::istringstream hs(head);
@@ -120,7 +127,14 @@ public:
                     value.erase(value.begin());
                 }
                 if (to_lower(key) == "content-length") {
-                    content_length = static_cast<size_t>(std::stoull(value));
+                    try {
+                        content_length = static_cast<size_t>(std::stoull(value));
+                    } catch (const std::exception&) {
+                        throw std::runtime_error("invalid Content-Length");
+                    }
+                    if (content_length > max_body_size) {
+                        throw std::runtime_error("HTTP body exceeds max_body_size");
+                    }
                 }
                 req.headers[std::move(key)] = std::move(value);
             }
@@ -136,6 +150,8 @@ public:
     }
 
 private:
+    static constexpr size_t max_header_size = 64 * 1024;
+    static constexpr size_t max_body_size = 16 * 1024 * 1024;
     std::string buffer_;
 };
 
@@ -179,7 +195,8 @@ public:
 private:
     void on_tcp_message(const TcpConnection::Ptr& conn, std::string_view data) {
         auto parser = std::any_cast<std::shared_ptr<HttpParser>>(conn->context());
-        parser->feed(data, [this, conn](HttpRequest req) {
+        try {
+            parser->feed(data, [this, conn](HttpRequest req) {
             const auto key = to_lower(req.method) + " " + req.path;
             HttpResponse resp;
             auto it = routes_.find(key);
@@ -193,7 +210,11 @@ private:
             if (!keep) {
                 conn->loop().run_after(std::chrono::milliseconds(10), [conn] { conn->close(); });
             }
-        });
+            });
+        } catch (const std::exception&) {
+            conn->send(HttpResponse::text("Bad Request", 400, "Bad Request").serialize(false));
+            conn->loop().run_after(std::chrono::milliseconds(10), [conn] { conn->close(); });
+        }
     }
 
     TcpServer server_;
@@ -265,7 +286,10 @@ public:
         }
         req << "\r\n" << body;
         const std::string wire = req.str();
-        ::send(fd, wire.data(), static_cast<int>(wire.size()), 0);
+        if (!send_all(fd, wire)) {
+            close_socket(fd);
+            return HttpResponse::text("Send Failed", 599, "Network Send Error");
+        }
 
         std::string response;
         char buf[8192];
@@ -319,6 +343,20 @@ private:
         return out;
     }
 
+    static bool send_all(socket_t fd, std::string_view data) {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            const size_t left = data.size() - sent;
+            const int chunk = static_cast<int>(std::min<size_t>(left, 64 * 1024));
+            const int n = static_cast<int>(::send(fd, data.data() + sent, chunk, 0));
+            if (n <= 0) {
+                return false;
+            }
+            sent += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
     static HttpResponse parse_response(const std::string& data) {
         HttpResponse resp;
         auto header_end = data.find("\r\n\r\n");
@@ -353,7 +391,57 @@ private:
             }
         }
         resp.body = data.substr(header_end + 4);
+        const auto transfer_encoding = header_value(resp.headers, "Transfer-Encoding");
+        const auto content_length = header_value(resp.headers, "Content-Length");
+        if (to_lower(transfer_encoding).find("chunked") != std::string::npos) {
+            resp.body = decode_chunked(resp.body);
+        } else if (!content_length.empty()) {
+            try {
+                const auto len = static_cast<size_t>(std::stoull(content_length));
+                if (resp.body.size() > len) {
+                    resp.body.resize(len);
+                }
+            } catch (const std::exception&) {
+            }
+        }
         return resp;
+    }
+
+    static std::string header_value(const std::map<std::string, std::string>& headers, std::string name) {
+        name = to_lower(std::move(name));
+        for (const auto& [key, value] : headers) {
+            if (to_lower(key) == name) {
+                return value;
+            }
+        }
+        return {};
+    }
+
+    static std::string decode_chunked(std::string_view body) {
+        std::string out;
+        size_t pos = 0;
+        while (pos < body.size()) {
+            const size_t line_end = body.find("\r\n", pos);
+            if (line_end == std::string_view::npos) {
+                break;
+            }
+            const auto size_line = body.substr(pos, line_end - pos);
+            size_t semi = size_line.find(';');
+            const auto hex = size_line.substr(0, semi);
+            size_t chunk_size = 0;
+            std::istringstream is{std::string(hex)};
+            is >> std::hex >> chunk_size;
+            if (!is) {
+                break;
+            }
+            pos = line_end + 2;
+            if (chunk_size == 0 || pos + chunk_size > body.size()) {
+                break;
+            }
+            out.append(body.substr(pos, chunk_size));
+            pos += chunk_size + 2;
+        }
+        return out;
     }
 };
 

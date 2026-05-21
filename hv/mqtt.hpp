@@ -235,29 +235,45 @@ private:
         std::string client_id;
     };
 
+    struct ServerAction {
+        enum class Type {
+            Send,
+            Close,
+            Connect,
+            Message,
+        };
+
+        Type type;
+        std::string data;
+        std::string client_id;
+        MqttMessage message;
+    };
+
     void handle_data(const ConnectionPtr& conn, std::string_view data) {
-        std::lock_guard lock(mutex_);
-        auto& state = clients_[conn->id()];
-        state.parser.feed(data, [this, conn, &state](uint8_t header, std::string body) {
-            handle_packet(conn, state, header, std::move(body));
-        });
+        std::vector<ServerAction> actions;
+        {
+            std::lock_guard lock(mutex_);
+            auto& state = clients_[conn->id()];
+            state.parser.feed(data, [this, &state, &actions](uint8_t header, std::string body) {
+                handle_packet_locked(state, header, std::move(body), actions);
+            });
+        }
+        dispatch_actions(conn, actions);
     }
 
-    void handle_packet(const ConnectionPtr& conn, ClientState& state, uint8_t header, std::string body) {
+    void handle_packet_locked(ClientState& state, uint8_t header, std::string body, std::vector<ServerAction>& actions) {
         const auto type = static_cast<MqttType>(header >> 4);
         if (type == MqttType::Connect) {
             size_t pos = 0;
             std::string protocol;
             if (!detail::mqtt_read_string(body, pos, protocol) || pos + 4 > body.size()) {
-                conn->close();
+                actions.push_back(ServerAction{ServerAction::Type::Close});
                 return;
             }
             pos += 4; // version, flags, keepalive
             detail::mqtt_read_string(body, pos, state.client_id);
-            conn->send(detail::mqtt_packet(0x20, std::string("\0\0", 2)));
-            if (on_connect) {
-                on_connect(conn, state.client_id);
-            }
+            actions.push_back(ServerAction{ServerAction::Type::Send, detail::mqtt_packet(0x20, std::string("\0\0", 2))});
+            actions.push_back(ServerAction{ServerAction::Type::Connect, {}, state.client_id});
         } else if (type == MqttType::Publish) {
             size_t pos = 0;
             MqttMessage msg;
@@ -265,9 +281,7 @@ private:
             msg.qos = static_cast<uint8_t>((header >> 1) & 0x03);
             if (detail::mqtt_read_string(body, pos, msg.topic)) {
                 msg.payload = body.substr(pos);
-                if (on_message) {
-                    on_message(conn, msg);
-                }
+                actions.push_back(ServerAction{ServerAction::Type::Message, {}, {}, std::move(msg)});
             }
         } else if (type == MqttType::Subscribe) {
             if (body.size() >= 2) {
@@ -275,12 +289,31 @@ private:
                 resp.push_back(body[0]);
                 resp.push_back(body[1]);
                 resp.push_back(0);
-                conn->send(detail::mqtt_packet(0x90, std::move(resp)));
+                actions.push_back(ServerAction{ServerAction::Type::Send, detail::mqtt_packet(0x90, std::move(resp))});
             }
         } else if (type == MqttType::PingReq) {
-            conn->send(detail::mqtt_packet(0xD0, {}));
+            actions.push_back(ServerAction{ServerAction::Type::Send, detail::mqtt_packet(0xD0, {})});
         } else if (type == MqttType::Disconnect) {
-            conn->close();
+            actions.push_back(ServerAction{ServerAction::Type::Close});
+        }
+    }
+
+    void dispatch_actions(const ConnectionPtr& conn, const std::vector<ServerAction>& actions) {
+        for (const auto& action : actions) {
+            if (action.type == ServerAction::Type::Send) {
+                conn->send(action.data);
+            } else if (action.type == ServerAction::Type::Close) {
+                conn->loop().run_after(std::chrono::milliseconds(10), [conn] { conn->close(); });
+                return;
+            } else if (action.type == ServerAction::Type::Connect) {
+                if (on_connect) {
+                    on_connect(conn, action.client_id);
+                }
+            } else if (action.type == ServerAction::Type::Message) {
+                if (on_message) {
+                    on_message(conn, action.message);
+                }
+            }
         }
     }
 

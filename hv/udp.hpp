@@ -61,14 +61,11 @@ public:
     void stop() {
         if (fd_ != invalid_socket) {
             loop_.post([this] {
-                if (fd_ != invalid_socket) {
-                    loop_.remove(fd_, true);
-                    fd_ = invalid_socket;
-                }
+                close_in_loop();
             });
         }
         loop_.stop();
-        if (thread_.joinable()) {
+        if (thread_.joinable() && std::this_thread::get_id() != thread_.get_id()) {
             thread_.join();
         }
     }
@@ -91,10 +88,19 @@ private:
                 continue;
             }
             if (!would_block()) {
-                stop();
+                close_in_loop();
+                loop_.stop();
             }
             break;
         }
+    }
+
+    void close_in_loop() {
+        if (fd_ == invalid_socket) {
+            return;
+        }
+        loop_.remove(fd_, true);
+        fd_ = invalid_socket;
     }
 
     EventLoop loop_;
@@ -107,15 +113,14 @@ public:
     UdpClient() { ensure_socket_runtime(); }
     ~UdpClient() { close(); }
 
-    bool open() {
-        fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+    bool open(int family = AF_INET) {
+        close();
+        fd_ = ::socket(family, SOCK_DGRAM, 0);
+        family_ = fd_ != invalid_socket ? family : AF_UNSPEC;
         return fd_ != invalid_socket;
     }
 
     bool send_to(std::string_view host, uint16_t port, std::string_view data) {
-        if (fd_ == invalid_socket && !open()) {
-            return false;
-        }
         addrinfo hints {};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_DGRAM;
@@ -127,6 +132,9 @@ public:
         }
         bool ok = false;
         for (addrinfo* ai = result; ai; ai = ai->ai_next) {
+            if ((fd_ == invalid_socket || family_ != ai->ai_family) && !open(ai->ai_family)) {
+                continue;
+            }
             if (::sendto(fd_, data.data(), static_cast<int>(data.size()), 0, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) >= 0) {
                 ok = true;
                 break;
@@ -168,11 +176,13 @@ public:
         if (fd_ != invalid_socket) {
             close_socket(fd_);
             fd_ = invalid_socket;
+            family_ = AF_UNSPEC;
         }
     }
 
 private:
     socket_t fd_ = invalid_socket;
+    int family_ = AF_UNSPEC;
 };
 
 } // namespace hv

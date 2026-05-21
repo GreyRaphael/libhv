@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace hv {
@@ -31,7 +32,7 @@ public:
 
     ~TcpConnection() { close(); }
 
-    socket_t fd() const { return fd_; }
+    socket_t fd() const { return fd_.load(); }
     socket_t id() const { return id_; }
     EventLoop& loop() { return loop_; }
     bool connected() const { return connected_.load(); }
@@ -47,7 +48,8 @@ public:
     void start() {
         auto self = shared_from_this();
         connected_.store(true);
-        loop_.add(fd_, EventLoop::Channel{
+        const socket_t fd = fd_.load();
+        loop_.add(fd, EventLoop::Channel{
             [weak = std::weak_ptr<TcpConnection>(self)](socket_t) {
                 if (auto conn = weak.lock()) {
                     conn->handle_read();
@@ -81,7 +83,7 @@ public:
                 return;
             }
             self->out_.push_back(std::move(data));
-            self->loop_.modify(self->fd_, true, true);
+            self->loop_.modify(self->fd_.load(), true, true);
         });
     }
 
@@ -90,13 +92,16 @@ public:
     }
 
     void close() {
-        socket_t old = fd_;
-        if (old == invalid_socket) {
-            return;
-        }
-        fd_ = invalid_socket;
         connected_.store(false);
-        loop_.remove(old, true);
+        if (loop_.running() && !loop_.in_loop_thread()) {
+            try {
+                auto self = shared_from_this();
+                loop_.post([self] { self->close_in_loop(); });
+                return;
+            } catch (const std::bad_weak_ptr&) {
+            }
+        }
+        close_in_loop();
     }
 
     MessageCallback on_message;
@@ -105,9 +110,13 @@ public:
 
 private:
     void handle_read() {
+        const socket_t fd = fd_.load();
+        if (fd == invalid_socket) {
+            return;
+        }
         std::array<char, 8192> buf {};
         while (true) {
-            const int n = static_cast<int>(::recv(fd_, buf.data(), static_cast<int>(buf.size()), 0));
+            const int n = static_cast<int>(::recv(fd, buf.data(), static_cast<int>(buf.size()), 0));
             if (n > 0) {
                 if (unpacker_) {
                     unpacker_->feed(buf.data(), static_cast<size_t>(n), [this](std::vector<uint8_t> packet) {
@@ -130,11 +139,15 @@ private:
     }
 
     void handle_write() {
+        const socket_t fd = fd_.load();
+        if (fd == invalid_socket) {
+            return;
+        }
         while (!out_.empty()) {
             std::string& front = out_.front();
             const char* ptr = front.data() + out_offset_;
             const size_t left = front.size() - out_offset_;
-            const int n = static_cast<int>(::send(fd_, ptr, static_cast<int>(left), 0));
+            const int n = static_cast<int>(::send(fd, ptr, static_cast<int>(left), 0));
             if (n > 0) {
                 out_offset_ += static_cast<size_t>(n);
                 if (out_offset_ == front.size()) {
@@ -148,11 +161,20 @@ private:
             }
             return;
         }
-        loop_.modify(fd_, true, false);
+        loop_.modify(fd_.load(), true, false);
+    }
+
+    void close_in_loop() {
+        const socket_t old = fd_.exchange(invalid_socket);
+        if (old == invalid_socket) {
+            return;
+        }
+        connected_.store(false);
+        loop_.remove(old, true);
     }
 
     EventLoop& loop_;
-    socket_t fd_ = invalid_socket;
+    std::atomic<socket_t> fd_ {invalid_socket};
     socket_t id_ = invalid_socket;
     std::atomic_bool connected_ {false};
     std::deque<std::string> out_;
@@ -332,18 +354,28 @@ public:
     }
 
     void send(std::string data) {
-        if (conn_) {
-            conn_->send(std::move(data));
+        ConnectionPtr conn;
+        {
+            std::lock_guard lock(conn_mutex_);
+            conn = conn_;
+        }
+        if (conn) {
+            conn->send(std::move(data));
         }
     }
 
     void stop() {
-        if (conn_) {
-            conn_->close();
+        ConnectionPtr conn;
+        {
+            std::lock_guard lock(conn_mutex_);
+            conn = std::move(conn_);
             conn_.reset();
         }
+        if (conn) {
+            conn->close();
+        }
         loop_.stop();
-        if (thread_.joinable()) {
+        if (thread_.joinable() && std::this_thread::get_id() != thread_.get_id()) {
             thread_.join();
         }
     }
@@ -359,18 +391,23 @@ private:
             close_socket(fd);
             return;
         }
-        conn_ = std::make_shared<TcpConnection>(loop_, fd);
+        auto conn = std::make_shared<TcpConnection>(loop_, fd);
         if (has_unpack_) {
-            conn_->set_unpack(unpack_setting_);
+            conn->set_unpack(unpack_setting_);
         }
-        conn_->on_connect = on_connection;
-        conn_->on_message = on_message;
-        conn_->on_close = on_close;
-        conn_->start();
+        conn->on_connect = on_connection;
+        conn->on_message = on_message;
+        conn->on_close = on_close;
+        {
+            std::lock_guard lock(conn_mutex_);
+            conn_ = conn;
+        }
+        conn->start();
     }
 
     EventLoop loop_;
     std::thread thread_;
+    std::mutex conn_mutex_;
     ConnectionPtr conn_;
     bool has_unpack_ = false;
     UnpackSetting unpack_setting_;

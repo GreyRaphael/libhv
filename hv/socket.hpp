@@ -23,7 +23,6 @@
 #include <io.h>
 #pragma comment(lib, "ws2_32.lib")
 #define HV_HAS_UNIX_DOMAIN_SOCKET 1
-#define unlink _unlink
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -100,6 +99,14 @@ inline void close_socket(socket_t fd) {
     closesocket(fd);
 #else
     close(fd);
+#endif
+}
+
+inline int unlink_path(const char* path) {
+#if defined(_WIN32)
+    return _unlink(path);
+#else
+    return ::unlink(path);
 #endif
 }
 
@@ -199,6 +206,7 @@ inline std::vector<addrinfo> resolve_tcp(std::string_view host, uint16_t port, b
         
         addrinfo copy = *ai;
         copy.ai_addr = static_cast<sockaddr*>(addr);
+        copy.ai_next = nullptr;
         try {
             out.push_back(copy);
         } catch (...) {
@@ -222,8 +230,12 @@ inline socket_t make_tcp_listen_socket(const Endpoint& ep, int backlog = 128) {
         }
         sockaddr_un addr {};
         addr.sun_family = AF_UNIX;
+        if (ep.path.size() >= sizeof(addr.sun_path)) {
+            close_socket(fd);
+            return invalid_socket;
+        }
         std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", ep.path.c_str());
-        ::unlink(ep.path.c_str());
+        unlink_path(ep.path.c_str());
         if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(fd, backlog) != 0) {
             close_socket(fd);
             return invalid_socket;
@@ -297,6 +309,10 @@ inline socket_t connect_socket_nonblocking(const Endpoint& ep) {
         set_nonblocking(fd);
         sockaddr_un addr {};
         addr.sun_family = AF_UNIX;
+        if (ep.path.size() >= sizeof(addr.sun_path)) {
+            close_socket(fd);
+            return invalid_socket;
+        }
         std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", ep.path.c_str());
         if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 && !would_block()) {
             close_socket(fd);

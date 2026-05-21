@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace hv {
 
@@ -21,6 +22,30 @@ namespace detail {
 inline std::string ws_lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
+}
+
+inline bool header_contains_token(std::string value, std::string token) {
+    value = ws_lower(std::move(value));
+    token = ws_lower(std::move(token));
+    size_t pos = 0;
+    while (pos <= value.size()) {
+        const size_t comma = value.find(',', pos);
+        auto part = value.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) {
+            part.erase(part.begin());
+        }
+        while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) {
+            part.pop_back();
+        }
+        if (part == token) {
+            return true;
+        }
+        if (comma == std::string::npos) {
+            return false;
+        }
+        pos = comma + 1;
+    }
+    return false;
 }
 } // namespace detail
 
@@ -164,71 +189,117 @@ private:
         WebSocketFrameParser parser;
     };
 
+    struct ParsedFrames {
+        std::vector<WebSocketMessage> messages;
+        std::vector<std::string> pongs;
+        bool close = false;
+    };
+
     void on_tcp_message(const ConnectionPtr& conn, std::string_view data) {
-        std::lock_guard lock(mutex_);
-        auto& state = states_[conn->id()];
-        if (!state.handshaked) {
-            state.http_buffer.append(data);
-            const auto end = state.http_buffer.find("\r\n\r\n");
-            if (end == std::string::npos) {
-                return;
-            }
-            const std::string head = state.http_buffer.substr(0, end);
-            std::istringstream hs(head);
-            std::string line;
-            std::string key;
-            while (std::getline(hs, line)) {
-                if (!line.empty() && line.back() == '\r') {
-                    line.pop_back();
+        std::string handshake_response;
+        bool call_open = false;
+        bool close_conn = false;
+        ParsedFrames parsed;
+        {
+            std::lock_guard lock(mutex_);
+            auto& state = states_[conn->id()];
+            if (!state.handshaked) {
+                state.http_buffer.append(data);
+                const auto end = state.http_buffer.find("\r\n\r\n");
+                if (end == std::string::npos) {
+                    return;
                 }
-                auto colon = line.find(':');
-                if (colon == std::string::npos) {
-                    continue;
+                const std::string head = state.http_buffer.substr(0, end);
+                std::istringstream hs(head);
+                std::string line;
+                std::string method;
+                std::string target;
+                std::string version;
+                hs >> method >> target >> version;
+                std::map<std::string, std::string> headers;
+                std::getline(hs, line);
+                while (std::getline(hs, line)) {
+                    if (!line.empty() && line.back() == '\r') {
+                        line.pop_back();
+                    }
+                    auto colon = line.find(':');
+                    if (colon == std::string::npos) {
+                        continue;
+                    }
+                    auto name = detail::ws_lower(line.substr(0, colon));
+                    auto value = line.substr(colon + 1);
+                    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+                        value.erase(value.begin());
+                    }
+                    headers[std::move(name)] = std::move(value);
                 }
-                auto name = line.substr(0, colon);
-                auto value = line.substr(colon + 1);
-                while (!value.empty() && value.front() == ' ') {
-                    value.erase(value.begin());
+                const auto key_it = headers.find("sec-websocket-key");
+                const bool valid = method == "GET" &&
+                                   key_it != headers.end() &&
+                                   detail::ws_lower(headers["upgrade"]) == "websocket" &&
+                                   detail::header_contains_token(headers["connection"], "upgrade") &&
+                                   headers["sec-websocket-version"] == "13";
+                if (!valid) {
+                    close_conn = true;
+                } else {
+                    std::ostringstream resp;
+                    resp << "HTTP/1.1 101 Switching Protocols\r\n"
+                         << "Upgrade: websocket\r\n"
+                         << "Connection: Upgrade\r\n"
+                         << "Sec-WebSocket-Accept: " << detail::websocket_accept_key(key_it->second) << "\r\n\r\n";
+                    handshake_response = resp.str();
+                    state.handshaked = true;
+                    call_open = true;
+                    const auto leftover = state.http_buffer.substr(end + 4);
+                    state.http_buffer.clear();
+                    if (!leftover.empty()) {
+                        parse_frames_locked(state, leftover, parsed);
+                    }
                 }
-                if (detail::ws_lower(name) == "sec-websocket-key") {
-                    key = value;
-                }
+            } else {
+                parse_frames_locked(state, data, parsed);
             }
-            if (key.empty()) {
-                conn->close();
-                return;
-            }
-            std::ostringstream resp;
-            resp << "HTTP/1.1 101 Switching Protocols\r\n"
-                 << "Upgrade: websocket\r\n"
-                 << "Connection: Upgrade\r\n"
-                 << "Sec-WebSocket-Accept: " << detail::websocket_accept_key(key) << "\r\n\r\n";
-            conn->send(resp.str());
-            state.handshaked = true;
-            if (on_open) {
-                on_open(conn);
-            }
-            const auto leftover = state.http_buffer.substr(end + 4);
-            state.http_buffer.clear();
-            if (!leftover.empty()) {
-                parse_frames(conn, state, leftover);
-            }
+        }
+
+        if (close_conn) {
+            conn->close();
             return;
         }
-        parse_frames(conn, state, data);
+        if (!handshake_response.empty()) {
+            conn->send(std::move(handshake_response));
+        }
+        if (call_open && on_open) {
+            on_open(conn);
+        }
+        dispatch_frames(conn, parsed);
     }
 
-    void parse_frames(const ConnectionPtr& conn, State& state, std::string_view data) {
-        state.parser.feed(data, [this, conn](WebSocketMessage msg) {
+    void parse_frames_locked(State& state, std::string_view data, ParsedFrames& parsed) {
+        state.parser.feed(data, [&parsed](WebSocketMessage msg) {
             if (msg.opcode == WebSocketOp::Ping) {
-                conn->send(websocket_frame(msg.payload, WebSocketOp::Pong, false));
+                parsed.pongs.push_back(std::move(msg.payload));
             } else if (msg.opcode == WebSocketOp::Close) {
-                conn->send(websocket_frame({}, WebSocketOp::Close, false));
-                conn->close();
-            } else if (on_message) {
-                on_message(conn, msg);
+                parsed.close = true;
+            } else {
+                parsed.messages.push_back(std::move(msg));
             }
         });
+    }
+
+    void dispatch_frames(const ConnectionPtr& conn, ParsedFrames& parsed) {
+        for (const auto& pong : parsed.pongs) {
+            conn->send(websocket_frame(pong, WebSocketOp::Pong, false));
+        }
+        if (parsed.close) {
+            conn->send(websocket_frame({}, WebSocketOp::Close, false));
+            conn->loop().run_after(std::chrono::milliseconds(10), [conn] { conn->close(); });
+            return;
+        }
+        for (const auto& msg : parsed.messages) {
+            if (on_message) {
+                on_message(conn, msg);
+            }
+        }
     }
 
     TcpServer server_;
@@ -246,7 +317,7 @@ public:
             conn_ = conn;
             send_handshake();
         };
-        client_.on_message = [this](const TcpConnection::Ptr&, std::string_view data) { on_tcp_message(data); };
+        client_.on_message = [this](const TcpConnection::Ptr& conn, std::string_view data) { on_tcp_message(conn, data); };
     }
 
     bool connect(std::string host, uint16_t port, std::string path = "/") {
@@ -294,16 +365,20 @@ private:
         conn_->send(req.str());
     }
 
-    void on_tcp_message(std::string_view data) {
+    void on_tcp_message(const TcpConnection::Ptr& conn, std::string_view data) {
         if (!handshaked_) {
             http_buffer_.append(data);
             const auto end = http_buffer_.find("\r\n\r\n");
             if (end == std::string::npos) {
                 return;
             }
-            handshaked_ = http_buffer_.find("101") != std::string::npos;
+            handshaked_ = validate_handshake_response(http_buffer_);
             const auto leftover = http_buffer_.substr(end + 4);
             http_buffer_.clear();
+            if (!handshaked_) {
+                conn->close();
+                return;
+            }
             if (handshaked_ && on_open) {
                 on_open();
             }
@@ -321,6 +396,39 @@ private:
                 on_message(msg);
             }
         });
+    }
+
+    bool validate_handshake_response(const std::string& response) const {
+        std::istringstream hs(response.substr(0, response.find("\r\n\r\n")));
+        std::string version;
+        int status = 0;
+        hs >> version >> status;
+        if (status != 101) {
+            return false;
+        }
+        std::string line;
+        std::getline(hs, line);
+        std::map<std::string, std::string> headers;
+        while (std::getline(hs, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            const auto colon = line.find(':');
+            if (colon == std::string::npos) {
+                continue;
+            }
+            auto name = detail::ws_lower(line.substr(0, colon));
+            auto value = line.substr(colon + 1);
+            while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+                value.erase(value.begin());
+            }
+            headers[std::move(name)] = std::move(value);
+        }
+        const auto accept = headers.find("sec-websocket-accept");
+        return accept != headers.end() &&
+               accept->second == detail::websocket_accept_key(key_) &&
+               detail::ws_lower(headers["upgrade"]) == "websocket" &&
+               detail::header_contains_token(headers["connection"], "upgrade");
     }
 
     TcpClient client_;

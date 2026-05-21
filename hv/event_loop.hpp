@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -43,6 +44,10 @@ public:
 #if defined(_WIN32)
         if (channels_.size() >= FD_SETSIZE) {
             throw std::runtime_error("Exceeded FD_SETSIZE on Windows");
+        }
+#else
+        if (fd >= FD_SETSIZE) {
+            throw std::runtime_error("fd exceeds FD_SETSIZE");
         }
 #endif
         channels_[fd] = std::move(channel);
@@ -162,6 +167,7 @@ public:
             }
         }
 
+        drain_tasks();
         current_loop_ = nullptr;
     }
 
