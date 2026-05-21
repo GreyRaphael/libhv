@@ -162,6 +162,14 @@ inline Endpoint unix_endpoint(std::string path) {
     return ep;
 }
 
+inline void free_resolved(std::vector<addrinfo>& infos) {
+    for (auto& ai : infos) {
+        std::free(ai.ai_addr);
+        ai.ai_addr = nullptr;
+    }
+    infos.clear();
+}
+
 inline std::vector<addrinfo> resolve_tcp(std::string_view host, uint16_t port, bool passive = false) {
     ensure_socket_runtime();
     addrinfo hints {};
@@ -183,23 +191,25 @@ inline std::vector<addrinfo> resolve_tcp(std::string_view host, uint16_t port, b
 
     std::vector<addrinfo> out;
     for (addrinfo* ai = result; ai; ai = ai->ai_next) {
+        void* addr = std::malloc(ai->ai_addrlen);
+        if (!addr) {
+            continue;
+        }
+        std::memcpy(addr, ai->ai_addr, ai->ai_addrlen);
+        
         addrinfo copy = *ai;
-        copy.ai_addr = static_cast<sockaddr*>(std::malloc(ai->ai_addrlen));
-        if (copy.ai_addr) {
-            std::memcpy(copy.ai_addr, ai->ai_addr, ai->ai_addrlen);
+        copy.ai_addr = static_cast<sockaddr*>(addr);
+        try {
             out.push_back(copy);
+        } catch (...) {
+            std::free(addr);
+            free_resolved(out);
+            freeaddrinfo(result);
+            throw;
         }
     }
     freeaddrinfo(result);
     return out;
-}
-
-inline void free_resolved(std::vector<addrinfo>& infos) {
-    for (auto& ai : infos) {
-        std::free(ai.ai_addr);
-        ai.ai_addr = nullptr;
-    }
-    infos.clear();
 }
 
 inline socket_t make_tcp_listen_socket(const Endpoint& ep, int backlog = 128) {

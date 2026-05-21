@@ -144,12 +144,19 @@ public:
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
 
     HttpServer() {
+        server_.on_connection = [this](const TcpConnection::Ptr& conn) {
+            conn->set_context(std::make_shared<HttpParser>());
+            if (on_connection) {
+                on_connection(conn);
+            }
+        };
         server_.on_message = [this](const TcpConnection::Ptr& conn, std::string_view data) {
             on_tcp_message(conn, data);
         };
         server_.on_close = [this](const TcpConnection::Ptr& conn) {
-            std::lock_guard lock(mutex_);
-            parsers_.erase(conn->id());
+            if (on_close) {
+                on_close(conn);
+            }
         };
     }
 
@@ -166,11 +173,13 @@ public:
     bool start_unix(std::string path) { return server_.start_unix(std::move(path)); }
     void stop() { server_.stop(); }
 
+    TcpConnection::EventCallback on_connection;
+    TcpConnection::EventCallback on_close;
+
 private:
     void on_tcp_message(const TcpConnection::Ptr& conn, std::string_view data) {
-        std::lock_guard lock(mutex_);
-        auto& parser = parsers_[conn->id()];
-        parser.feed(data, [this, conn](HttpRequest req) {
+        auto parser = std::any_cast<std::shared_ptr<HttpParser>>(conn->context());
+        parser->feed(data, [this, conn](HttpRequest req) {
             const auto key = to_lower(req.method) + " " + req.path;
             HttpResponse resp;
             auto it = routes_.find(key);
@@ -188,8 +197,6 @@ private:
     }
 
     TcpServer server_;
-    std::mutex mutex_;
-    std::unordered_map<socket_t, HttpParser> parsers_;
     std::unordered_map<std::string, Handler> routes_;
 };
 
@@ -225,15 +232,26 @@ inline std::optional<Url> parse_http_url(std::string_view url) {
 class HttpClient {
 public:
     HttpResponse request(std::string method, std::string_view url, std::string body = {},
-                         std::map<std::string, std::string> headers = {}) {
+                         std::map<std::string, std::string> headers = {},
+                         std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
         auto parsed = parse_http_url(url);
         if (!parsed) {
             return HttpResponse::text("Bad URL", 400, "Bad Request");
         }
-        socket_t fd = connect_blocking(parsed->host, parsed->port);
+        socket_t fd = connect_blocking(parsed->host, parsed->port, timeout);
         if (fd == invalid_socket) {
             return HttpResponse::text("Connect Failed", 599, "Network Connect Timeout");
         }
+
+#if defined(_WIN32)
+        DWORD tv = static_cast<DWORD>(timeout.count());
+#else
+        struct timeval tv {};
+        tv.tv_sec = static_cast<long>(timeout.count() / 1000);
+        tv.tv_usec = static_cast<long>((timeout.count() % 1000) * 1000);
+#endif
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
 
         std::ostringstream req;
         req << method << ' ' << parsed->target << " HTTP/1.1\r\n";
@@ -263,13 +281,16 @@ public:
         return parse_response(response);
     }
 
-    HttpResponse GET(std::string_view url) { return request("GET", url); }
-    HttpResponse POST(std::string_view url, std::string body, std::map<std::string, std::string> headers = {}) {
-        return request("POST", url, std::move(body), std::move(headers));
+    HttpResponse GET(std::string_view url, std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+        return request("GET", url, {}, {}, timeout);
+    }
+    HttpResponse POST(std::string_view url, std::string body, std::map<std::string, std::string> headers = {},
+                      std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+        return request("POST", url, std::move(body), std::move(headers), timeout);
     }
 
 private:
-    static socket_t connect_blocking(const std::string& host, uint16_t port) {
+    static socket_t connect_blocking(const std::string& host, uint16_t port, std::chrono::milliseconds timeout) {
         ensure_socket_runtime();
         auto infos = resolve_tcp(host, port, false);
         socket_t out = invalid_socket;
@@ -278,6 +299,16 @@ private:
             if (fd == invalid_socket) {
                 continue;
             }
+
+#if defined(_WIN32)
+            DWORD tv = static_cast<DWORD>(timeout.count());
+#else
+            struct timeval tv {};
+            tv.tv_sec = static_cast<long>(timeout.count() / 1000);
+            tv.tv_usec = static_cast<long>((timeout.count() % 1000) * 1000);
+#endif
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+
             if (::connect(fd, ai.ai_addr, static_cast<socklen_t>(ai.ai_addrlen)) == 0) {
                 out = fd;
                 break;

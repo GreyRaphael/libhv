@@ -3,6 +3,7 @@
 #include "event_loop.hpp"
 #include "unpack.hpp"
 
+#include <any>
 #include <array>
 #include <atomic>
 #include <deque>
@@ -38,6 +39,10 @@ public:
     void set_unpack(UnpackSetting setting) {
         unpacker_ = std::make_unique<Unpacker>(std::move(setting));
     }
+
+    void set_context(std::any ctx) { context_ = std::move(ctx); }
+    const std::any& context() const { return context_; }
+    std::any& context() { return context_; }
 
     void start() {
         auto self = shared_from_this();
@@ -153,6 +158,7 @@ private:
     std::deque<std::string> out_;
     size_t out_offset_ = 0;
     std::unique_ptr<Unpacker> unpacker_;
+    std::any context_;
 };
 
 class TcpServer {

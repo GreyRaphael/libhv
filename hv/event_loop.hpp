@@ -40,6 +40,11 @@ public:
 
     void add(socket_t fd, Channel channel) {
         std::lock_guard lock(mutex_);
+#if defined(_WIN32)
+        if (channels_.size() >= FD_SETSIZE) {
+            throw std::runtime_error("Exceeded FD_SETSIZE on Windows");
+        }
+#endif
         channels_[fd] = std::move(channel);
     }
 
