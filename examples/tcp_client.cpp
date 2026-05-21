@@ -18,10 +18,10 @@ int main() {
     hv::TcpClient client;
     client.set_unpack(unpack);
     client.on_connection = [](const hv::TcpConnection::Ptr& conn) {
-        std::println("connected to server, fd={}", conn->fd());
+        std::println("connected to server, fd = {}", conn->fd());
     };
     client.on_message = [](const hv::TcpConnection::Ptr&, std::string_view msg) {
-        std::println("client recv {} bytes, content={}", msg.size(), msg);
+        std::println("client recv {} bytes, content = {}", msg.size(), msg);
     };
     client.on_close = [](const hv::TcpConnection::Ptr&) {
         std::println("connection closed");
