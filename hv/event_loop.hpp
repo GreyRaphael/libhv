@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -16,8 +17,19 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #if defined(__linux__)
 #include <sys/epoll.h>
+#if defined(HV_USE_IO_URING)
+#include <liburing.h>
+#include <poll.h>
+#endif
 #endif
 
 #if defined(__APPLE__) || defined(__FreeBSD__)
@@ -259,6 +271,676 @@ private:
         socket_t max_fd_ = 0;
     };
 
+    // --- IocpEngine (Windows) ---
+
+#if defined(_WIN32)
+    struct IocpEngine : IoEngine {
+        struct State;
+
+        struct Operation {
+            OVERLAPPED overlapped {};
+            State* state = nullptr;
+            bool read = false;
+            bool pending = false;
+        };
+
+        struct State {
+            explicit State(socket_t s)
+                : fd(s) {
+                read_op.state = this;
+                read_op.read = true;
+                write_op.state = this;
+                write_op.read = false;
+            }
+
+            socket_t fd = invalid_socket;
+            bool associated = false;
+            bool removed = false;
+            bool want_read = false;
+            bool want_write = false;
+            bool fallback_read = false;
+            bool fallback_write = false;
+            bool datagram = false;
+            Operation read_op;
+            Operation write_op;
+        };
+
+        struct ReadyEvent {
+            State* state = nullptr;
+            bool read = false;
+        };
+
+        explicit IocpEngine(EventLoop& l) : IoEngine(l) {
+            iocp_ = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
+            if (!iocp_) {
+                throw std::runtime_error("CreateIoCompletionPort failed");
+            }
+        }
+
+        ~IocpEngine() override {
+            if (iocp_) {
+                ::CloseHandle(iocp_);
+            }
+        }
+
+        void add(socket_t fd, const Channel& ch) override {
+            auto state = std::make_unique<State>(fd);
+            State* ptr = state.get();
+            states_[fd] = std::move(state);
+            ptr->datagram = is_datagram(fd);
+            update_interest(*ptr, ch);
+            associate(*ptr);
+            arm_read(*ptr);
+            arm_write(*ptr);
+        }
+
+        void modify(socket_t fd, const Channel& ch) override {
+            State* state = find_state(fd);
+            if (!state || state->removed) {
+                return;
+            }
+            update_interest(*state, ch);
+            if (!state->want_read) {
+                state->fallback_read = false;
+                cancel(state->read_op);
+            }
+            if (!state->want_write) {
+                state->fallback_write = false;
+                cancel(state->write_op);
+            }
+            arm_read(*state);
+            arm_write(*state);
+        }
+
+        void remove(socket_t fd) override {
+            auto it = states_.find(fd);
+            if (it == states_.end()) {
+                return;
+            }
+            auto state = std::move(it->second);
+            states_.erase(it);
+            state->removed = true;
+            state->want_read = false;
+            state->want_write = false;
+            state->fallback_read = false;
+            state->fallback_write = false;
+            cancel(state->read_op);
+            cancel(state->write_op);
+            retired_.push_back(std::move(state));
+            cleanup_retired();
+        }
+
+        int wait(std::chrono::milliseconds timeout) override {
+            ready_.clear();
+
+            poll_fallback(std::chrono::milliseconds(0));
+            if (ready_.empty()) {
+                if (has_pending_iocp()) {
+                    wait_iocp(timeout_ms(timeout));
+                    if (ready_.size() < max_events) {
+                        poll_fallback(std::chrono::milliseconds(0));
+                    }
+                } else {
+                    poll_fallback(timeout);
+                }
+            }
+
+            cleanup_retired();
+            return static_cast<int>(ready_.size());
+        }
+
+        void dispatch() override {
+            for (const ReadyEvent& event : ready_) {
+                State* state = event.state;
+                if (!is_active(state) || state->removed) {
+                    continue;
+                }
+
+                const socket_t fd = state->fd;
+                if (event.read) {
+                    if (state->want_read) {
+                        if (auto cb = loop.callback_for(fd, true)) {
+                            cb(fd);
+                        }
+                    }
+                    if (is_active(state) && state->want_read) {
+                        arm_read(*state);
+                    }
+                } else {
+                    if (state->want_write) {
+                        if (auto cb = loop.callback_for(fd, false)) {
+                            cb(fd);
+                        }
+                    }
+                    if (is_active(state) && state->want_write) {
+                        arm_write(*state);
+                    }
+                }
+            }
+        }
+
+    private:
+        static constexpr size_t max_events = 1024;
+
+        static DWORD timeout_ms(std::chrono::milliseconds timeout) {
+            if (timeout.count() <= 0) {
+                return 0;
+            }
+            const auto capped = std::min<int64_t>(timeout.count(), static_cast<int64_t>(std::numeric_limits<DWORD>::max() - 1));
+            return static_cast<DWORD>(capped);
+        }
+
+        void wait_iocp(DWORD ms) {
+            while (ready_.size() < max_events) {
+                DWORD bytes = 0;
+                ULONG_PTR key = 0;
+                OVERLAPPED* overlapped = nullptr;
+                const BOOL ok = ::GetQueuedCompletionStatus(iocp_, &bytes, &key, &overlapped, ms);
+                (void)bytes;
+                (void)key;
+                ms = 0;
+
+                if (!overlapped) {
+                    (void)ok;
+                    break;
+                }
+
+                auto* op = reinterpret_cast<Operation*>(overlapped);
+                op->pending = false;
+                State* state = op->state;
+                if (!state || state->removed) {
+                    continue;
+                }
+                if ((op->read && state->want_read) || (!op->read && state->want_write)) {
+                    ready_.push_back(ReadyEvent{state, op->read});
+                }
+            }
+        }
+
+        int poll_fallback(std::chrono::milliseconds timeout) {
+            fd_set rfds;
+            fd_set wfds;
+            FD_ZERO(&rfds);
+            FD_ZERO(&wfds);
+
+            std::vector<State*> read_states;
+            std::vector<State*> write_states;
+            for (auto& [fd, state] : states_) {
+                if (state->removed) {
+                    continue;
+                }
+                if (state->want_read && state->fallback_read && rfds.fd_count < FD_SETSIZE) {
+                    FD_SET(fd, &rfds);
+                    read_states.push_back(state.get());
+                }
+                if (state->want_write && state->fallback_write && wfds.fd_count < FD_SETSIZE) {
+                    FD_SET(fd, &wfds);
+                    write_states.push_back(state.get());
+                }
+            }
+
+            if (read_states.empty() && write_states.empty()) {
+                return 0;
+            }
+
+            timeval tv {};
+            tv.tv_sec = static_cast<long>(timeout.count() / 1000);
+            tv.tv_usec = static_cast<long>((timeout.count() % 1000) * 1000);
+            const int n = ::select(0, read_states.empty() ? nullptr : &rfds, write_states.empty() ? nullptr : &wfds, nullptr, &tv);
+            if (n <= 0) {
+                return n;
+            }
+
+            for (State* state : read_states) {
+                if (ready_.size() >= max_events) {
+                    break;
+                }
+                if (is_active(state) && state->want_read && FD_ISSET(state->fd, &rfds)) {
+                    ready_.push_back(ReadyEvent{state, true});
+                }
+            }
+            for (State* state : write_states) {
+                if (ready_.size() >= max_events) {
+                    break;
+                }
+                if (is_active(state) && state->want_write && FD_ISSET(state->fd, &wfds)) {
+                    ready_.push_back(ReadyEvent{state, false});
+                }
+            }
+            return static_cast<int>(ready_.size());
+        }
+
+        bool has_pending_iocp() const {
+            for (const auto& [fd, state] : states_) {
+                (void)fd;
+                if (state->read_op.pending || state->write_op.pending) {
+                    return true;
+                }
+            }
+            for (const auto& state : retired_) {
+                if (state->read_op.pending || state->write_op.pending) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        State* find_state(socket_t fd) {
+            auto it = states_.find(fd);
+            return it == states_.end() ? nullptr : it->second.get();
+        }
+
+        bool is_active(const State* state) const {
+            if (!state) {
+                return false;
+            }
+            auto it = states_.find(state->fd);
+            return it != states_.end() && it->second.get() == state;
+        }
+
+        void update_interest(State& state, const Channel& ch) {
+            state.want_read = ch.want_read;
+            state.want_write = ch.want_write;
+        }
+
+        static bool is_datagram(socket_t fd) {
+            int type = 0;
+            int len = sizeof(type);
+            if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &len) != 0) {
+                return false;
+            }
+            return type == SOCK_DGRAM;
+        }
+
+        void associate(State& state) {
+            if (state.associated) {
+                return;
+            }
+            HANDLE handle = reinterpret_cast<HANDLE>(state.fd);
+            HANDLE rc = ::CreateIoCompletionPort(handle, iocp_, static_cast<ULONG_PTR>(state.fd), 0);
+            if (!rc) {
+                DWORD err = ::GetLastError();
+                if (err != ERROR_INVALID_PARAMETER && err != ERROR_INVALID_HANDLE) {
+                    throw std::system_error(err, std::system_category(), "CreateIoCompletionPort associate failed");
+                }
+            }
+            state.associated = true;
+        }
+
+        void arm_read(State& state) {
+            if (state.removed || !state.want_read || state.fallback_read || state.read_op.pending) {
+                return;
+            }
+            if (state.datagram) {
+                state.fallback_read = true;
+                return;
+            }
+            issue_recv(state, state.read_op);
+        }
+
+        void arm_write(State& state) {
+            if (state.removed || !state.want_write || state.fallback_write || state.write_op.pending) {
+                return;
+            }
+            state.fallback_write = true;
+        }
+
+        void issue_recv(State& state, Operation& op) {
+            op.overlapped = OVERLAPPED{};
+            op.pending = true;
+
+            WSABUF buf {0, &zero_byte_};
+            DWORD bytes = 0;
+            DWORD flags = 0;
+            const int rc = ::WSARecv(state.fd, &buf, 1, &bytes, &flags, &op.overlapped, nullptr);
+            if (rc == SOCKET_ERROR) {
+                const int err = ::WSAGetLastError();
+                if (err == WSAEINVAL || err == WSAENOTCONN || err == WSAEOPNOTSUPP) {
+                    op.pending = false;
+                    state.fallback_read = true;
+                } else if (err != WSA_IO_PENDING) {
+                    post_failed_completion(state, op);
+                }
+            }
+        }
+
+        void issue_send(State& state, Operation& op) {
+            op.overlapped = OVERLAPPED{};
+            op.pending = true;
+
+            WSABUF buf {0, &zero_byte_};
+            DWORD bytes = 0;
+            const int rc = ::WSASend(state.fd, &buf, 1, &bytes, 0, &op.overlapped, nullptr);
+            if (rc == SOCKET_ERROR) {
+                const int err = ::WSAGetLastError();
+                if (err == WSAEINVAL || err == WSAENOTCONN || err == WSAEOPNOTSUPP) {
+                    op.pending = false;
+                    state.fallback_write = true;
+                } else if (err != WSA_IO_PENDING) {
+                    post_failed_completion(state, op);
+                }
+            }
+        }
+
+        void post_failed_completion(State& state, Operation& op) {
+            if (!::PostQueuedCompletionStatus(iocp_, 0, static_cast<ULONG_PTR>(state.fd), &op.overlapped)) {
+                op.pending = false;
+            }
+        }
+
+        void cancel(Operation& op) {
+            if (!op.pending || !op.state) {
+                return;
+            }
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0600
+            ::CancelIoEx(reinterpret_cast<HANDLE>(op.state->fd), &op.overlapped);
+#else
+            ::CancelIo(reinterpret_cast<HANDLE>(op.state->fd));
+#endif
+        }
+
+        void cleanup_retired() {
+            for (auto it = retired_.begin(); it != retired_.end();) {
+                const State& state = **it;
+                if (!state.read_op.pending && !state.write_op.pending) {
+                    it = retired_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        HANDLE iocp_ = nullptr;
+        char zero_byte_ = 0;
+        std::unordered_map<socket_t, std::unique_ptr<State>> states_;
+        std::vector<std::unique_ptr<State>> retired_;
+        std::vector<ReadyEvent> ready_;
+    };
+#endif
+
+    // --- IoUringEngine (Linux, optional) ---
+
+#if defined(__linux__) && defined(HV_USE_IO_URING)
+    struct IoUringEngine : IoEngine {
+        struct State;
+
+        struct Operation {
+            State* state = nullptr;
+            bool read = false;
+            bool pending = false;
+        };
+
+        struct State {
+            explicit State(socket_t s)
+                : fd(s) {
+                read_op.state = this;
+                read_op.read = true;
+                write_op.state = this;
+                write_op.read = false;
+            }
+
+            socket_t fd = invalid_socket;
+            bool removed = false;
+            bool want_read = false;
+            bool want_write = false;
+            Operation read_op;
+            Operation write_op;
+        };
+
+        struct ReadyEvent {
+            State* state = nullptr;
+            bool read = false;
+        };
+
+        explicit IoUringEngine(EventLoop& l) : IoEngine(l) {
+            const int rc = ::io_uring_queue_init(queue_entries, &ring_, 0);
+            if (rc < 0) {
+                throw std::runtime_error("io_uring_queue_init failed");
+            }
+            initialized_ = true;
+        }
+
+        ~IoUringEngine() override {
+            if (initialized_) {
+                ::io_uring_queue_exit(&ring_);
+            }
+        }
+
+        void add(socket_t fd, const Channel& ch) override {
+            auto state = std::make_unique<State>(fd);
+            State* ptr = state.get();
+            states_[fd] = std::move(state);
+            update_interest(*ptr, ch);
+            arm_read(*ptr);
+            arm_write(*ptr);
+        }
+
+        void modify(socket_t fd, const Channel& ch) override {
+            State* state = find_state(fd);
+            if (!state || state->removed) {
+                return;
+            }
+            update_interest(*state, ch);
+            if (!state->want_read) {
+                cancel(state->read_op);
+            }
+            if (!state->want_write) {
+                cancel(state->write_op);
+            }
+            arm_read(*state);
+            arm_write(*state);
+        }
+
+        void remove(socket_t fd) override {
+            auto it = states_.find(fd);
+            if (it == states_.end()) {
+                return;
+            }
+            auto state = std::move(it->second);
+            states_.erase(it);
+            state->removed = true;
+            state->want_read = false;
+            state->want_write = false;
+            cancel(state->read_op);
+            cancel(state->write_op);
+            retired_.push_back(std::move(state));
+            cleanup_retired();
+        }
+
+        int wait(std::chrono::milliseconds timeout) override {
+            ready_.clear();
+            ::io_uring_submit(&ring_);
+
+            struct io_uring_cqe* cqe = nullptr;
+            struct __kernel_timespec ts = timeout_ts(timeout);
+            int rc = ::io_uring_wait_cqe_timeout(&ring_, &cqe, &ts);
+            if (rc < 0) {
+                cleanup_retired();
+                return 0;
+            }
+
+            process_cqe(cqe);
+            ::io_uring_cqe_seen(&ring_, cqe);
+
+            while (ready_.size() < max_events && ::io_uring_peek_cqe(&ring_, &cqe) == 0) {
+                process_cqe(cqe);
+                ::io_uring_cqe_seen(&ring_, cqe);
+            }
+
+            cleanup_retired();
+            return static_cast<int>(ready_.size());
+        }
+
+        void dispatch() override {
+            for (const ReadyEvent& event : ready_) {
+                State* state = event.state;
+                if (!is_active(state) || state->removed) {
+                    continue;
+                }
+
+                const socket_t fd = state->fd;
+                if (event.read) {
+                    if (state->want_read) {
+                        if (auto cb = loop.callback_for(fd, true)) {
+                            cb(fd);
+                        }
+                    }
+                    if (is_active(state) && state->want_read) {
+                        arm_read(*state);
+                    }
+                } else {
+                    if (state->want_write) {
+                        if (auto cb = loop.callback_for(fd, false)) {
+                            cb(fd);
+                        }
+                    }
+                    if (is_active(state) && state->want_write) {
+                        arm_write(*state);
+                    }
+                }
+            }
+        }
+
+    private:
+        static constexpr unsigned queue_entries = 1024;
+        static constexpr size_t max_events = 1024;
+
+        static struct __kernel_timespec timeout_ts(std::chrono::milliseconds timeout) {
+            const auto count = std::max<int64_t>(timeout.count(), 0);
+            struct __kernel_timespec ts {};
+            ts.tv_sec = static_cast<decltype(ts.tv_sec)>(count / 1000);
+            ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>((count % 1000) * 1000000);
+            return ts;
+        }
+
+        static unsigned read_poll_mask() {
+            unsigned mask = POLLIN | POLLERR | POLLHUP;
+#if defined(POLLRDHUP)
+            mask |= POLLRDHUP;
+#endif
+            return mask;
+        }
+
+        static unsigned write_poll_mask() {
+            return POLLOUT | POLLERR | POLLHUP;
+        }
+
+        State* find_state(socket_t fd) {
+            auto it = states_.find(fd);
+            return it == states_.end() ? nullptr : it->second.get();
+        }
+
+        bool is_active(const State* state) const {
+            if (!state) {
+                return false;
+            }
+            auto it = states_.find(state->fd);
+            return it != states_.end() && it->second.get() == state;
+        }
+
+        void update_interest(State& state, const Channel& ch) {
+            state.want_read = ch.want_read;
+            state.want_write = ch.want_write;
+        }
+
+        struct io_uring_sqe* get_sqe() {
+            if (struct io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_)) {
+                return sqe;
+            }
+            ::io_uring_submit(&ring_);
+            struct io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
+            if (!sqe) {
+                throw std::runtime_error("io_uring_get_sqe failed");
+            }
+            return sqe;
+        }
+
+        void arm_read(State& state) {
+            if (state.removed || !state.want_read || state.read_op.pending) {
+                return;
+            }
+            arm_poll(state, state.read_op, read_poll_mask());
+        }
+
+        void arm_write(State& state) {
+            if (state.removed || !state.want_write || state.write_op.pending) {
+                return;
+            }
+            arm_poll(state, state.write_op, write_poll_mask());
+        }
+
+        void arm_poll(State& state, Operation& op, unsigned mask) {
+            struct io_uring_sqe* sqe = get_sqe();
+            op.pending = true;
+            ::io_uring_prep_poll_add(sqe, state.fd, mask);
+            ::io_uring_sqe_set_data(sqe, &op);
+        }
+
+        void cancel(Operation& op) {
+            if (!op.pending) {
+                return;
+            }
+            struct io_uring_sqe* sqe = get_sqe();
+            ::io_uring_prep_poll_remove(sqe, reinterpret_cast<__u64>(&op));
+            ::io_uring_sqe_set_data(sqe, nullptr);
+        }
+
+        void process_cqe(struct io_uring_cqe* cqe) {
+            if (!cqe) {
+                return;
+            }
+            auto* op = static_cast<Operation*>(::io_uring_cqe_get_data(cqe));
+            if (!op) {
+                return;
+            }
+
+            op->pending = false;
+            State* state = op->state;
+            if (!state || state->removed) {
+                return;
+            }
+
+            const bool interested = op->read ? state->want_read : state->want_write;
+            if (cqe->res == -ECANCELED) {
+                if (interested) {
+                    if (op->read) {
+                        arm_read(*state);
+                    } else {
+                        arm_write(*state);
+                    }
+                }
+                return;
+            }
+            if (!interested) {
+                return;
+            }
+
+            const unsigned mask = cqe->res >= 0 ? static_cast<unsigned>(cqe->res) : (op->read ? read_poll_mask() : write_poll_mask());
+            const unsigned wanted = op->read ? read_poll_mask() : write_poll_mask();
+            if (cqe->res < 0 || (mask & wanted) != 0) {
+                ready_.push_back(ReadyEvent{state, op->read});
+            }
+        }
+
+        void cleanup_retired() {
+            for (auto it = retired_.begin(); it != retired_.end();) {
+                const State& state = **it;
+                if (!state.read_op.pending && !state.write_op.pending) {
+                    it = retired_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        struct io_uring ring_ {};
+        bool initialized_ = false;
+        std::unordered_map<socket_t, std::unique_ptr<State>> states_;
+        std::vector<std::unique_ptr<State>> retired_;
+        std::vector<ReadyEvent> ready_;
+    };
+#endif
+
     // --- EpollEngine (Linux) ---
 
 #if defined(__linux__)
@@ -361,9 +1043,9 @@ private:
             struct ::kevent ev[2];
             int n = 0;
 
-            EV_SET(&ev[n], fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+            EV_SET(&ev[n], fd, EVFILT_READ, EV_ADD | EV_CLEAR | (ch.want_read ? EV_ENABLE : EV_DISABLE), 0, 0, nullptr);
             ++n;
-            EV_SET(&ev[n], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+            EV_SET(&ev[n], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR | (ch.want_write ? EV_ENABLE : EV_DISABLE), 0, 0, nullptr);
             ++n;
 
             ::kevent(kq_, ev, n, nullptr, 0, nullptr);
@@ -419,7 +1101,11 @@ private:
     // --- compile-time engine selection ---
 
     using IoEngineImpl =
-#if defined(__linux__)
+#if defined(_WIN32)
+        IocpEngine;
+#elif defined(__linux__) && defined(HV_USE_IO_URING)
+        IoUringEngine;
+#elif defined(__linux__)
         EpollEngine;
 #elif defined(__APPLE__) || defined(__FreeBSD__)
         KqueueEngine;

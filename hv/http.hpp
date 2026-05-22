@@ -314,12 +314,12 @@ public:
     }
 
 private:
-    static socket_t connect_blocking(const std::string& host, uint16_t port, std::chrono::milliseconds timeout) {
+    static socket_t connect_blocking(std::string_view host, uint16_t port, std::chrono::milliseconds timeout) {
         ensure_socket_runtime();
         auto infos = resolve_tcp(host, port, false);
         socket_t out = invalid_socket;
         for (const auto& ai : infos) {
-            socket_t fd = ::socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
+            socket_t fd = create_socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
             if (fd == invalid_socket) {
                 continue;
             }

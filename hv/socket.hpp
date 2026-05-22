@@ -102,6 +102,14 @@ inline void close_socket(socket_t fd) {
 #endif
 }
 
+inline socket_t create_socket(int family, int type, int protocol) {
+#if defined(_WIN32)
+    return ::WSASocketW(family, type, protocol, nullptr, 0, WSA_FLAG_OVERLAPPED);
+#else
+    return ::socket(family, type, protocol);
+#endif
+}
+
 inline int unlink_path(const char* path) {
 #if defined(_WIN32)
     return _unlink(path);
@@ -224,7 +232,7 @@ inline socket_t make_tcp_listen_socket(const Endpoint& ep, int backlog = 128) {
     ensure_socket_runtime();
     if (ep.unix_domain) {
 #if defined(HV_HAS_UNIX_DOMAIN_SOCKET)
-        socket_t fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        socket_t fd = create_socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd == invalid_socket) {
             return invalid_socket;
         }
@@ -250,7 +258,7 @@ inline socket_t make_tcp_listen_socket(const Endpoint& ep, int backlog = 128) {
     auto infos = resolve_tcp(ep.host, ep.port, true);
     socket_t listen_fd = invalid_socket;
     for (const auto& ai : infos) {
-        socket_t fd = ::socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
+        socket_t fd = create_socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
         if (fd == invalid_socket) {
             continue;
         }
@@ -282,7 +290,7 @@ inline socket_t make_udp_socket(const Endpoint& ep) {
 
     socket_t out = invalid_socket;
     for (addrinfo* ai = result; ai; ai = ai->ai_next) {
-        socket_t fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        socket_t fd = create_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd == invalid_socket) {
             continue;
         }
@@ -302,7 +310,7 @@ inline socket_t connect_socket_nonblocking(const Endpoint& ep) {
     ensure_socket_runtime();
     if (ep.unix_domain) {
 #if defined(HV_HAS_UNIX_DOMAIN_SOCKET)
-        socket_t fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        socket_t fd = create_socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd == invalid_socket) {
             return invalid_socket;
         }
@@ -327,7 +335,7 @@ inline socket_t connect_socket_nonblocking(const Endpoint& ep) {
     auto infos = resolve_tcp(ep.host, ep.port, false);
     socket_t out = invalid_socket;
     for (const auto& ai : infos) {
-        socket_t fd = ::socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
+        socket_t fd = create_socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
         if (fd == invalid_socket) {
             continue;
         }

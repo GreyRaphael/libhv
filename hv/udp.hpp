@@ -115,7 +115,7 @@ public:
 
     bool open(int family = AF_INET) {
         close();
-        fd_ = ::socket(family, SOCK_DGRAM, 0);
+        fd_ = create_socket(family, SOCK_DGRAM, 0);
         family_ = fd_ != invalid_socket ? family : AF_UNSPEC;
         return fd_ != invalid_socket;
     }
