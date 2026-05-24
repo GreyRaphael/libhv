@@ -8,6 +8,7 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -26,7 +27,9 @@ public:
 
     TcpConnection(EventLoop& loop, socket_t fd)
         : loop_(loop), fd_(fd), id_(fd) {
-        set_nonblocking(fd_);
+        if (!set_nonblocking(fd_)) {
+            throw std::system_error(socket_last_error(), std::system_category(), "set_nonblocking");
+        }
         set_nodelay(fd_);
     }
 
@@ -77,6 +80,9 @@ public:
     }
 
     void send(std::string data) {
+        if (data.empty()) {
+            return;
+        }
         auto self = shared_from_this();
         loop_.post([self, data = std::move(data)]() mutable {
             if (!self->connected()) {
@@ -116,7 +122,7 @@ private:
         }
         std::array<char, 8192> buf {};
         while (true) {
-            const int n = static_cast<int>(::recv(fd, buf.data(), static_cast<int>(buf.size()), 0));
+            const int n = recv_socket(fd, buf.data(), static_cast<int>(buf.size()), 0);
             if (n > 0) {
                 if (unpacker_) {
                     unpacker_->feed(buf.data(), static_cast<size_t>(n), [this](std::vector<uint8_t> packet) {
@@ -145,9 +151,14 @@ private:
         }
         while (!out_.empty()) {
             std::string& front = out_.front();
+            if (front.empty()) {
+                out_.pop_front();
+                out_offset_ = 0;
+                continue;
+            }
             const char* ptr = front.data() + out_offset_;
             const size_t left = front.size() - out_offset_;
-            const int n = static_cast<int>(::send(fd, ptr, static_cast<int>(left), 0));
+            const int n = send_socket(fd, ptr, static_cast<int>(left), 0);
             if (n > 0) {
                 out_offset_ += static_cast<size_t>(n);
                 if (out_offset_ == front.size()) {
@@ -201,7 +212,14 @@ public:
             return false;
         }
         workers_.start(thread_num_);
-        accept_thread_ = std::thread([this] { accept_loop_.run(); });
+        auto started = std::make_shared<std::promise<void>>();
+        auto ready = started->get_future();
+        accept_thread_ = std::thread([this, started] {
+            accept_loop_.run([started] {
+                started->set_value();
+            });
+        });
+        ready.wait();
         accept_loop_.post([this] {
             accept_loop_.add(listen_fd_, EventLoop::Channel{
                 [this](socket_t fd) { handle_accept(fd); },
@@ -272,11 +290,14 @@ private:
         while (true) {
             sockaddr_storage ss {};
             socklen_t len = sizeof(ss);
-            socket_t client = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&ss), &len);
+            socket_t client = accept_socket(listen_fd, reinterpret_cast<sockaddr*>(&ss), &len);
             if (client == invalid_socket) {
                 return;
             }
-            set_nonblocking(client);
+            if (!set_nonblocking(client)) {
+                close_socket(client);
+                continue;
+            }
             set_nodelay(client);
             EventLoop& loop = workers_.next_loop();
             loop.post([this, client, &loop] {
@@ -326,7 +347,14 @@ public:
 
     bool connect(const Endpoint& ep) {
         if (!thread_.joinable()) {
-            thread_ = std::thread([this] { loop_.run(); });
+            auto started = std::make_shared<std::promise<void>>();
+            auto ready = started->get_future();
+            thread_ = std::thread([this, started] {
+                loop_.run([started] {
+                    started->set_value();
+                });
+            });
+            ready.wait();
         }
 
         socket_t fd = connect_socket_nonblocking(ep);

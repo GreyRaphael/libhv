@@ -5,6 +5,8 @@
 #include <array>
 #include <chrono>
 #include <functional>
+#include <future>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -30,7 +32,14 @@ public:
         if (fd_ == invalid_socket) {
             return false;
         }
-        thread_ = std::thread([this] { loop_.run(); });
+        auto started = std::make_shared<std::promise<void>>();
+        auto ready = started->get_future();
+        thread_ = std::thread([this, started] {
+            loop_.run([started] {
+                started->set_value();
+            });
+        });
+        ready.wait();
         loop_.post([this] {
             loop_.add(fd_, EventLoop::Channel{
                 [this](socket_t) { handle_read(); },
@@ -48,10 +57,11 @@ public:
     }
 
     void send_to(const void* data, size_t size, const sockaddr* peer, socklen_t peer_len) {
+        std::lock_guard lock(fd_mutex_);
         if (fd_ == invalid_socket) {
             return;
         }
-        ::sendto(fd_, static_cast<const char*>(data), static_cast<int>(size), 0, peer, peer_len);
+        sendto_socket(fd_, static_cast<const char*>(data), static_cast<int>(size), 0, peer, peer_len);
     }
 
     void send_to(std::string_view data, const UdpPacket& packet) {
@@ -59,7 +69,7 @@ public:
     }
 
     void stop() {
-        if (fd_ != invalid_socket) {
+        if (current_fd() != invalid_socket) {
             loop_.post([this] {
                 close_in_loop();
             });
@@ -78,9 +88,9 @@ private:
             std::array<char, 65536> buf {};
             UdpPacket packet;
             packet.peer_len = sizeof(packet.peer);
-            const int n = static_cast<int>(::recvfrom(fd_, buf.data(), static_cast<int>(buf.size()), 0,
-                                                      reinterpret_cast<sockaddr*>(&packet.peer), &packet.peer_len));
-            if (n > 0) {
+            const int n = recvfrom_socket(fd_, buf.data(), static_cast<int>(buf.size()), 0,
+                                          reinterpret_cast<sockaddr*>(&packet.peer), &packet.peer_len);
+            if (n >= 0) {
                 packet.data.assign(buf.data(), static_cast<size_t>(n));
                 if (on_message) {
                     on_message(packet);
@@ -95,7 +105,13 @@ private:
         }
     }
 
+    socket_t current_fd() const {
+        std::lock_guard lock(fd_mutex_);
+        return fd_;
+    }
+
     void close_in_loop() {
+        std::lock_guard lock(fd_mutex_);
         if (fd_ == invalid_socket) {
             return;
         }
@@ -105,6 +121,7 @@ private:
 
     EventLoop loop_;
     std::thread thread_;
+    mutable std::mutex fd_mutex_;
     socket_t fd_ = invalid_socket;
 };
 
@@ -135,7 +152,7 @@ public:
             if ((fd_ == invalid_socket || family_ != ai->ai_family) && !open(ai->ai_family)) {
                 continue;
             }
-            if (::sendto(fd_, data.data(), static_cast<int>(data.size()), 0, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) >= 0) {
+            if (sendto_socket(fd_, data.data(), static_cast<int>(data.size()), 0, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) >= 0) {
                 ok = true;
                 break;
             }
@@ -155,7 +172,10 @@ public:
         timeval tv {};
         tv.tv_sec = static_cast<long>(timeout.count() / 1000);
         tv.tv_usec = static_cast<long>((timeout.count() % 1000) * 1000);
-        const int ready = ::select(static_cast<int>(fd_ + 1), &rfds, nullptr, nullptr, &tv);
+        int ready = 0;
+        do {
+            ready = ::select(static_cast<int>(fd_ + 1), &rfds, nullptr, nullptr, &tv);
+        } while (ready < 0 && interrupted());
         if (ready <= 0) {
             return std::nullopt;
         }
@@ -163,9 +183,9 @@ public:
         std::array<char, 65536> buf {};
         UdpPacket packet;
         packet.peer_len = sizeof(packet.peer);
-        const int n = static_cast<int>(::recvfrom(fd_, buf.data(), static_cast<int>(buf.size()), 0,
-                                                  reinterpret_cast<sockaddr*>(&packet.peer), &packet.peer_len));
-        if (n <= 0) {
+        const int n = recvfrom_socket(fd_, buf.data(), static_cast<int>(buf.size()), 0,
+                                      reinterpret_cast<sockaddr*>(&packet.peer), &packet.peer_len);
+        if (n < 0) {
             return std::nullopt;
         }
         packet.data.assign(buf.data(), static_cast<size_t>(n));

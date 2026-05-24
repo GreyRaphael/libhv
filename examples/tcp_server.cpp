@@ -1,24 +1,16 @@
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <hv/hv.hpp>
 #include <iostream>
-#include <print>
 #include <thread>
 
 std::string int32_to_big_endian_string(int32_t value) {
-    // 1. 如果当前系统是小端序(Little Endian)，则翻转字节使其变成大端序
-    if constexpr (std::endian::native == std::endian::little) {
-        value = std::byteswap(value);
-    }
-
-    // 2. 此时 value 已经在内存中是大端序了，直接将其字节拷贝到 string 中
+    const uint32_t net_value = htonl(static_cast<uint32_t>(value));
     std::string result;
-    result.resize(sizeof(int32_t));
-
-    // 使用 std::memcpy 安全地规避严格别名规则(Strict Aliasing Rule)
-    std::memcpy(result.data(), &value, sizeof(int32_t));
-
+    result.resize(sizeof(net_value));
+    std::memcpy(result.data(), &net_value, sizeof(net_value));
     return result;
 }
 
@@ -43,17 +35,17 @@ int main() {
     server.set_thread_num(2);
     server.set_unpack(unpack);
     server.on_connection = [](const hv::TcpConnection::Ptr& conn) {
-        std::println("tcp client connected:, fd={}", conn->id());
+        std::cout << "tcp client connected:, fd=" << conn->id() << '\n';
     };
     server.on_message = [](const hv::TcpConnection::Ptr& conn, std::string_view msg) {
-        std::println("server recv {} bytes, content={}", msg.size(), msg);
+        std::cout << "server recv " << msg.size() << " bytes, content=" << msg << '\n';
         std::string processed{msg.data() + 4, msg.size() - 4};
         for (char& c : processed) {
             c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         }
 
-        auto length_str = int32_to_big_endian_string(processed.size() * 2);
-        std::println("sever send {} bytes", processed.size() * 2 + length_str.size());
+        auto length_str = int32_to_big_endian_string(static_cast<int32_t>(processed.size() * 2));
+        std::cout << "sever send " << processed.size() * 2 + length_str.size() << " bytes\n";
 
         conn->send(length_str);
         conn->send(processed);

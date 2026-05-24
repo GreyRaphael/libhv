@@ -1,6 +1,5 @@
 #include <hv/hv.hpp>
 #include <iostream>
-#include <print>
 
 int main() {
     hv::UnpackSetting unpack;
@@ -18,13 +17,13 @@ int main() {
     hv::TcpClient client;
     client.set_unpack(unpack);
     client.on_connection = [](const hv::TcpConnection::Ptr& conn) {
-        std::println("connected to server, fd = {}", conn->fd());
+        std::cout << "connected to server, fd = " << conn->fd() << '\n';
     };
     client.on_message = [](const hv::TcpConnection::Ptr&, std::string_view msg) {
-        std::println("client recv {} bytes, content = {}", msg.size(), msg);
+        std::cout << "client recv " << msg.size() << " bytes, content = " << msg << '\n';
     };
     client.on_close = [](const hv::TcpConnection::Ptr&) {
-        std::println("connection closed");
+        std::cout << "connection closed\n";
     };
 
     if (!client.connect("127.0.0.1", 12345)) {

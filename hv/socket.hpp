@@ -17,6 +17,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <afunix.h>
@@ -91,6 +94,15 @@ inline bool would_block(int ec = socket_last_error()) {
 #endif
 }
 
+inline bool interrupted(int ec = socket_last_error()) {
+#if defined(_WIN32)
+    (void)ec;
+    return false;
+#else
+    return ec == EINTR;
+#endif
+}
+
 inline void close_socket(socket_t fd) {
     if (fd == invalid_socket) {
         return;
@@ -102,11 +114,26 @@ inline void close_socket(socket_t fd) {
 #endif
 }
 
+inline bool set_no_sigpipe(socket_t fd, bool enabled = true) {
+#if defined(SO_NOSIGPIPE)
+    int opt = enabled ? 1 : 0;
+    return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&opt), sizeof(opt)) == 0;
+#else
+    (void)fd;
+    (void)enabled;
+    return true;
+#endif
+}
+
 inline socket_t create_socket(int family, int type, int protocol) {
 #if defined(_WIN32)
     return ::WSASocketW(family, type, protocol, nullptr, 0, WSA_FLAG_OVERLAPPED);
 #else
-    return ::socket(family, type, protocol);
+    socket_t fd = ::socket(family, type, protocol);
+    if (fd != invalid_socket && type == SOCK_STREAM) {
+        set_no_sigpipe(fd);
+    }
+    return fd;
 #endif
 }
 
@@ -144,6 +171,50 @@ inline bool set_reuseaddr(socket_t fd, bool enabled = true) {
 inline bool set_nodelay(socket_t fd, bool enabled = true) {
     int opt = enabled ? 1 : 0;
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&opt), sizeof(opt)) == 0;
+}
+
+inline int recv_socket(socket_t fd, char* data, int size, int flags = 0) {
+    int n = 0;
+    do {
+        n = static_cast<int>(::recv(fd, data, size, flags));
+    } while (n < 0 && interrupted());
+    return n;
+}
+
+inline int send_socket(socket_t fd, const char* data, int size, int flags = 0) {
+#if !defined(_WIN32) && defined(MSG_NOSIGNAL)
+    flags |= MSG_NOSIGNAL;
+#endif
+    int n = 0;
+    do {
+        n = static_cast<int>(::send(fd, data, size, flags));
+    } while (n < 0 && interrupted());
+    return n;
+}
+
+inline socket_t accept_socket(socket_t fd, sockaddr* addr, socklen_t* len) {
+    while (true) {
+        socket_t client = ::accept(fd, addr, len);
+        if (client != invalid_socket || !interrupted()) {
+            return client;
+        }
+    }
+}
+
+inline int recvfrom_socket(socket_t fd, char* data, int size, int flags, sockaddr* peer, socklen_t* peer_len) {
+    int n = 0;
+    do {
+        n = static_cast<int>(::recvfrom(fd, data, size, flags, peer, peer_len));
+    } while (n < 0 && interrupted());
+    return n;
+}
+
+inline int sendto_socket(socket_t fd, const char* data, int size, int flags, const sockaddr* peer, socklen_t peer_len) {
+    int n = 0;
+    do {
+        n = static_cast<int>(::sendto(fd, data, size, flags, peer, peer_len));
+    } while (n < 0 && interrupted());
+    return n;
 }
 
 inline std::string sockaddr_to_string(const sockaddr* addr, socklen_t len) {
@@ -244,11 +315,10 @@ inline socket_t make_tcp_listen_socket(const Endpoint& ep, int backlog = 128) {
         }
         std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", ep.path.c_str());
         unlink_path(ep.path.c_str());
-        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(fd, backlog) != 0) {
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(fd, backlog) != 0 || !set_nonblocking(fd)) {
             close_socket(fd);
             return invalid_socket;
         }
-        set_nonblocking(fd);
         return fd;
 #else
         return invalid_socket;
@@ -263,8 +333,7 @@ inline socket_t make_tcp_listen_socket(const Endpoint& ep, int backlog = 128) {
             continue;
         }
         set_reuseaddr(fd);
-        if (::bind(fd, ai.ai_addr, static_cast<socklen_t>(ai.ai_addrlen)) == 0 && ::listen(fd, backlog) == 0) {
-            set_nonblocking(fd);
+        if (::bind(fd, ai.ai_addr, static_cast<socklen_t>(ai.ai_addrlen)) == 0 && ::listen(fd, backlog) == 0 && set_nonblocking(fd)) {
             listen_fd = fd;
             break;
         }
@@ -295,8 +364,7 @@ inline socket_t make_udp_socket(const Endpoint& ep) {
             continue;
         }
         set_reuseaddr(fd);
-        if (::bind(fd, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) == 0) {
-            set_nonblocking(fd);
+        if (::bind(fd, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) == 0 && set_nonblocking(fd)) {
             out = fd;
             break;
         }
@@ -314,7 +382,10 @@ inline socket_t connect_socket_nonblocking(const Endpoint& ep) {
         if (fd == invalid_socket) {
             return invalid_socket;
         }
-        set_nonblocking(fd);
+        if (!set_nonblocking(fd)) {
+            close_socket(fd);
+            return invalid_socket;
+        }
         sockaddr_un addr {};
         addr.sun_family = AF_UNIX;
         if (ep.path.size() >= sizeof(addr.sun_path)) {
@@ -322,7 +393,7 @@ inline socket_t connect_socket_nonblocking(const Endpoint& ep) {
             return invalid_socket;
         }
         std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", ep.path.c_str());
-        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 && !would_block()) {
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 && !would_block() && !interrupted()) {
             close_socket(fd);
             return invalid_socket;
         }
@@ -339,9 +410,12 @@ inline socket_t connect_socket_nonblocking(const Endpoint& ep) {
         if (fd == invalid_socket) {
             continue;
         }
-        set_nonblocking(fd);
+        if (!set_nonblocking(fd)) {
+            close_socket(fd);
+            continue;
+        }
         set_nodelay(fd);
-        if (::connect(fd, ai.ai_addr, static_cast<socklen_t>(ai.ai_addrlen)) == 0 || would_block()) {
+        if (::connect(fd, ai.ai_addr, static_cast<socklen_t>(ai.ai_addrlen)) == 0 || would_block() || interrupted()) {
             out = fd;
             break;
         }

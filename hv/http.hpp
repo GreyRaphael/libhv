@@ -294,7 +294,7 @@ public:
         std::string response;
         char buf[8192];
         while (true) {
-            const int n = static_cast<int>(::recv(fd, buf, sizeof(buf), 0));
+            const int n = recv_socket(fd, buf, static_cast<int>(sizeof(buf)), 0);
             if (n > 0) {
                 response.append(buf, static_cast<size_t>(n));
                 continue;
@@ -348,7 +348,7 @@ private:
         while (sent < data.size()) {
             const size_t left = data.size() - sent;
             const int chunk = static_cast<int>(std::min<size_t>(left, 64 * 1024));
-            const int n = static_cast<int>(::send(fd, data.data() + sent, chunk, 0));
+            const int n = send_socket(fd, data.data() + sent, chunk, 0);
             if (n <= 0) {
                 return false;
             }
