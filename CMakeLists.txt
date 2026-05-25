@@ -54,6 +54,7 @@ if(BUILD_EXAMPLES)
         tcp_client
         tcp_one_acceptor_multi_workers
         tcp_multi_acceptors
+        tcp_reuseport
         unpack_delimiter
         unpack_fixed_length
         unpack_length_field

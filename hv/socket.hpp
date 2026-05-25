@@ -168,6 +168,24 @@ inline bool set_reuseaddr(socket_t fd, bool enabled = true) {
     return setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt)) == 0;
 }
 
+inline bool supports_reuseport() {
+#if defined(SO_REUSEPORT)
+    return true;
+#else
+    return false;
+#endif
+}
+
+inline bool set_reuseport(socket_t fd, bool enabled = true) {
+#if defined(SO_REUSEPORT)
+    int opt = enabled ? 1 : 0;
+    return setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char*>(&opt), sizeof(opt)) == 0;
+#else
+    (void)fd;
+    return !enabled;
+#endif
+}
+
 inline bool set_nodelay(socket_t fd, bool enabled = true) {
     int opt = enabled ? 1 : 0;
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&opt), sizeof(opt)) == 0;
@@ -299,10 +317,16 @@ inline std::vector<addrinfo> resolve_tcp(std::string_view host, uint16_t port, b
     return out;
 }
 
-inline socket_t make_tcp_listen_socket(const Endpoint& ep, int backlog = 128) {
+inline socket_t make_tcp_listen_socket(const Endpoint& ep, int backlog = 128, bool reuse_port = false) {
     ensure_socket_runtime();
+    if (reuse_port && !supports_reuseport()) {
+        return invalid_socket;
+    }
     if (ep.unix_domain) {
 #if defined(HV_HAS_UNIX_DOMAIN_SOCKET)
+        if (reuse_port) {
+            return invalid_socket;
+        }
         socket_t fd = create_socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd == invalid_socket) {
             return invalid_socket;
@@ -333,6 +357,10 @@ inline socket_t make_tcp_listen_socket(const Endpoint& ep, int backlog = 128) {
             continue;
         }
         set_reuseaddr(fd);
+        if (reuse_port && !set_reuseport(fd)) {
+            close_socket(fd);
+            continue;
+        }
         if (::bind(fd, ai.ai_addr, static_cast<socklen_t>(ai.ai_addrlen)) == 0 && ::listen(fd, backlog) == 0 && set_nonblocking(fd)) {
             listen_fd = fd;
             break;
