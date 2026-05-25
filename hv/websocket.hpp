@@ -166,7 +166,9 @@ public:
         };
     }
 
-    void set_thread_num(size_t threads) { server_.set_thread_num(threads); }
+    void set_thread_num(size_t threads, TcpServer::ThreadMode mode = TcpServer::ThreadMode::OneAcceptorMultiWorkers) {
+        server_.set_thread_num(threads, mode);
+    }
     bool start(std::string host, uint16_t port) { return server_.start(std::move(host), port); }
     bool start_unix(std::string path) { return server_.start_unix(std::move(path)); }
     void stop() { server_.stop(); }

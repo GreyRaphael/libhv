@@ -176,7 +176,9 @@ public:
         };
     }
 
-    void set_thread_num(size_t threads) { server_.set_thread_num(threads); }
+    void set_thread_num(size_t threads, TcpServer::ThreadMode mode = TcpServer::ThreadMode::OneAcceptorMultiWorkers) {
+        server_.set_thread_num(threads, mode);
+    }
 
     void route(std::string method, std::string path, Handler handler) {
         routes_[to_lower(std::move(method)) + " " + std::move(path)] = std::move(handler);

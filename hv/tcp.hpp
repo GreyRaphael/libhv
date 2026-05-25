@@ -196,6 +196,11 @@ private:
 
 class TcpServer {
 public:
+    enum class ThreadMode {
+        OneAcceptorMultiWorkers,
+        MultiAcceptors,
+    };
+
     using ConnectionPtr = TcpConnection::Ptr;
     using ConnectionCallback = TcpConnection::EventCallback;
     using MessageCallback = TcpConnection::MessageCallback;
@@ -203,32 +208,37 @@ public:
     TcpServer() = default;
     ~TcpServer() { stop(); }
 
-    void set_thread_num(size_t threads) { thread_num_ = std::max<size_t>(1, threads); }
+    void set_thread_num(size_t threads, ThreadMode mode = ThreadMode::OneAcceptorMultiWorkers) {
+        thread_num_ = std::max<size_t>(1, threads);
+        thread_mode_ = mode;
+    }
+
+    ThreadMode thread_mode() const { return thread_mode_; }
+    size_t thread_num() const { return thread_num_; }
+
     void set_unpack(UnpackSetting setting) { unpack_setting_ = std::move(setting); has_unpack_ = true; }
 
     bool start(const Endpoint& ep, int backlog = 128) {
-        listen_fd_ = make_tcp_listen_socket(ep, backlog);
-        if (listen_fd_ == invalid_socket) {
+        if (listen_fd_.load() != invalid_socket) {
             return false;
         }
-        workers_.start(thread_num_);
-        auto started = std::make_shared<std::promise<void>>();
-        auto ready = started->get_future();
-        accept_thread_ = std::thread([this, started] {
-            accept_loop_.run([started] {
-                started->set_value();
-            });
-        });
-        ready.wait();
-        accept_loop_.post([this] {
-            accept_loop_.add(listen_fd_, EventLoop::Channel{
-                [this](socket_t fd) { handle_accept(fd); },
-                {},
-                {},
-                true,
-                false,
-            });
-        });
+        const socket_t listen_fd = make_tcp_listen_socket(ep, backlog);
+        if (listen_fd == invalid_socket) {
+            return false;
+        }
+        listen_fd_.store(listen_fd);
+
+        try {
+            if (thread_mode_ == ThreadMode::OneAcceptorMultiWorkers) {
+                workers_.start(thread_num_);
+                start_acceptors(1);
+            } else {
+                start_acceptors(thread_num_);
+            }
+        } catch (...) {
+            stop();
+            return false;
+        }
         return true;
     }
 
@@ -241,14 +251,16 @@ public:
     }
 
     void stop() {
-        if (listen_fd_ != invalid_socket) {
-            accept_loop_.post([this] {
-                if (listen_fd_ != invalid_socket) {
-                    accept_loop_.remove(listen_fd_, true);
-                    listen_fd_ = invalid_socket;
-                }
-            });
+        const socket_t listen_fd = listen_fd_.exchange(invalid_socket);
+        if (listen_fd != invalid_socket) {
+            for (auto& acceptor : acceptors_) {
+                EventLoop* loop = &acceptor->loop();
+                loop->post([loop, listen_fd] {
+                    loop->remove(listen_fd, false);
+                });
+            }
         }
+
         std::vector<ConnectionPtr> conns;
         {
             std::lock_guard lock(connections_mutex_);
@@ -261,9 +273,13 @@ public:
         for (auto& conn : conns) {
             conn->close();
         }
-        accept_loop_.stop();
-        if (accept_thread_.joinable()) {
-            accept_thread_.join();
+
+        for (auto& acceptor : acceptors_) {
+            acceptor->stop();
+        }
+        acceptors_.clear();
+        if (listen_fd != invalid_socket) {
+            close_socket(listen_fd);
         }
         workers_.stop();
     }
@@ -286,7 +302,37 @@ public:
     ConnectionCallback on_close;
 
 private:
-    void handle_accept(socket_t listen_fd) {
+    void start_acceptors(size_t count) {
+        const socket_t listen_fd = listen_fd_.load();
+        acceptors_.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto acceptor = std::make_unique<EventLoopThread>();
+            acceptor->start();
+            EventLoop* loop = &acceptor->loop();
+            acceptors_.push_back(std::move(acceptor));
+            loop->post([this, loop, listen_fd] {
+                if (listen_fd_.load() != listen_fd) {
+                    return;
+                }
+                loop->add(listen_fd, EventLoop::Channel{
+                    [this, loop](socket_t fd) { handle_accept(fd, *loop); },
+                    {},
+                    {},
+                    true,
+                    false,
+                });
+            });
+        }
+    }
+
+    EventLoop& connection_loop(EventLoop& acceptor_loop) {
+        if (thread_mode_ == ThreadMode::MultiAcceptors) {
+            return acceptor_loop;
+        }
+        return workers_.next_loop();
+    }
+
+    void handle_accept(socket_t listen_fd, EventLoop& acceptor_loop) {
         while (true) {
             sockaddr_storage ss {};
             socklen_t len = sizeof(ss);
@@ -299,9 +345,9 @@ private:
                 continue;
             }
             set_nodelay(client);
-            EventLoop& loop = workers_.next_loop();
-            loop.post([this, client, &loop] {
-                auto conn = std::make_shared<TcpConnection>(loop, client);
+            EventLoop* loop = &connection_loop(acceptor_loop);
+            loop->post([this, client, loop] {
+                auto conn = std::make_shared<TcpConnection>(*loop, client);
                 if (has_unpack_) {
                     conn->set_unpack(unpack_setting_);
                 }
@@ -326,9 +372,9 @@ private:
     }
 
     size_t thread_num_ = 1;
-    socket_t listen_fd_ = invalid_socket;
-    EventLoop accept_loop_;
-    std::thread accept_thread_;
+    ThreadMode thread_mode_ = ThreadMode::OneAcceptorMultiWorkers;
+    std::atomic<socket_t> listen_fd_ {invalid_socket};
+    std::vector<std::unique_ptr<EventLoopThread>> acceptors_;
     EventLoopThreadPool workers_;
     bool has_unpack_ = false;
     UnpackSetting unpack_setting_;
