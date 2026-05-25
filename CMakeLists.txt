@@ -52,6 +52,9 @@ if(BUILD_EXAMPLES)
     set(HV_EXAMPLES
         tcp_server
         tcp_client
+        unpack_delimiter
+        unpack_fixed_length
+        unpack_length_field
         udp_server
         udp_client
         http_server

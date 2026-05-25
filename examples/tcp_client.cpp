@@ -1,5 +1,9 @@
 #include <hv/hv.hpp>
+
+#include <cstdint>
+#include <cstring>
 #include <iostream>
+#include <limits>
 
 int main() {
     hv::UnpackSetting unpack;
@@ -13,6 +17,7 @@ int main() {
     unpack.length_field_offset = 0;
     unpack.length_field_bytes = 4;
     unpack.length_field_big_endian = true;
+    unpack.initial_bytes_to_strip = 4;
 
     hv::TcpClient client;
     client.set_unpack(unpack);
@@ -38,16 +43,17 @@ int main() {
             break;
         }
         if (!line.empty()) {
-            int32_t net_size = htonl(line.size());
+            if (line.size() > std::numeric_limits<uint32_t>::max()) {
+                std::cerr << "message too large\n";
+                continue;
+            }
+
+            const uint32_t net_size = htonl(static_cast<uint32_t>(line.size()));
             std::string packet;
-            packet.resize(4 + line.size());  // 分配 4 字节 Header + Body 长度
+            packet.resize(sizeof(net_size) + line.size());
+            std::memcpy(packet.data(), &net_size, sizeof(net_size));
+            std::memcpy(packet.data() + sizeof(net_size), line.data(), line.size());
 
-            // 将 4 字节的大端序长度拷贝进 packet 的前 4 字节
-            memcpy(packet.data(), &net_size, 4);
-            // 将 Body 拷贝进后面的空间
-            memcpy(packet.data() + 4, line.data(), line.size());
-
-            // 💡 只进行一次 send，保证数据的绝对连续性和内存安全
             client.send(packet);
         }
     }
